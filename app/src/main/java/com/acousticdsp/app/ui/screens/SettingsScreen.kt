@@ -32,11 +32,11 @@ fun SettingsScreen(
     settings: AppSettings,
     shizukuStatus: ShizukuStatus,
     envRouteLabel: String,
+    dspDiagnostics: String,
     monitorSource: MonitorSourceType,
     monitorFileName: String?,
     onRequestShizuku: () -> Unit,
-    onStartCaptureMode: () -> Unit,
-    onStopCaptureMode: () -> Unit,
+    onSelectShizukuMode: (ShizukuAudioMode) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onExportAll: () -> Unit,
     onImportTxt: () -> Unit,
@@ -54,8 +54,14 @@ fun SettingsScreen(
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Shizuku サービス連携", color = DspColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("Shizuku サービス連携 & 音声経路", color = DspColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     Text("検出環境: $envRouteLabel", color = DspColors.TextSecondary, fontSize = 12.sp)
+                    if (dspDiagnostics.isNotBlank()) {
+                        Text(dspDiagnostics, color = DspColors.Cyan, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    if (shizukuStatus.diagnostics.isNotBlank()) {
+                        Text("Shizuku: ${shizukuStatus.diagnostics}", color = DspColors.TextTertiary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -76,30 +82,34 @@ fun SettingsScreen(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 ShizukuAudioMode.entries.forEach { mode ->
                     val active = settings.shizukuMode == mode
                     Box(
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .clip(RoundedCornerShape(4.dp))
                             .background(if (active) DspColors.CyanDim else DspColors.Well)
                             .then(if (active) Modifier.border(1.dp, DspColors.Cyan, RoundedCornerShape(4.dp)) else Modifier)
-                            .clickable {
-                                onUpdateSettings { it.copy(shizukuMode = mode) }
-                                if (mode == ShizukuAudioMode.PLAYBACK_CAPTURE) onStartCaptureMode() else onStopCaptureMode()
-                            }
-                            .padding(8.dp)
+                            .clickable { onSelectShizukuMode(mode) }
+                            .padding(horizontal = 10.dp, vertical = 9.dp)
                     ) {
-                        Text(mode.label, color = if (active) DspColors.TextPrimary else DspColors.TextSecondary, fontSize = 11.sp)
+                        Text(mode.label, color = if (active) DspColors.TextPrimary else DspColors.TextSecondary, fontSize = 12.sp)
                     }
                 }
+            }
+            if (settings.shizukuMode == ShizukuAudioMode.PLAYBACK_CAPTURE) {
+                Text(
+                    "※画面収録方式は元アプリの生音が同時に鳴る場合があります（自己UIDのループ再録音は除外済）。",
+                    color = DspColors.Amber,
+                    fontSize = 11.sp
+                )
             }
         }
 
         SettingSegmentRow(
             title = "内部サンプルレート",
-            subtitle = "C++20 DSP コアおよび Oboe 出力周波数",
+            subtitle = "ループバック/システム連携時は 48 kHz 推奨",
             options = listOf(48000 to "48 kHz", 96000 to "96 kHz"),
             selected = settings.sampleRateHz,
             onSelect = { sr -> onUpdateSettings { it.copy(sampleRateHz = sr) } }
@@ -178,7 +188,7 @@ fun SettingsScreen(
         ) {
             Text("オープンソースライセンス表記", color = DspColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Text(
-                "DSP Processing Core: Frieve EffeTune (${GeneratedEffeTuneCatalog.plugins.size} plugins) — Copyright (c) Frieve-A / Yoshiyuki Kobayashi (MIT License). PFFFT v1.1.0 (BSD-like). Google Oboe (Apache-2.0). Shizuku API (Apache-2.0).",
+                "DSP Processing Core: Frieve EffeTune (${GeneratedEffeTuneCatalog.plugins.size} plugins) — Copyright (c) Frieve-A / Yoshiyuki Kobayashi (MIT License). PFFFT v1.1.0 (BSD-like). Google Oboe (Apache-2.0). Shizuku API & HiddenApiBypass (Apache-2.0).",
                 color = DspColors.TextTertiary,
                 fontSize = 11.sp
             )
