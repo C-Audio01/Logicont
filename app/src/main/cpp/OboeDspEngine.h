@@ -29,7 +29,6 @@ struct FxChainNodeConfig {
 
 struct EqBankConfig {
     float preGainDb = 0.0f;
-    // Packed 76 floats per FifteenBandPEQPlugin instance (up to 2 cascaded = 30 bands)
     std::vector<std::array<float, 76>> peqL;
     std::vector<std::array<float, 76>> peqR;
     uint32_t fifteenBandHash = 0x5b2fb687u;
@@ -49,11 +48,13 @@ public:
     void setMonitorSource(MonitorSource source);
     void setPcmLoopBuffer(const float* interleavedStereo, int32_t frameCount);
     void pushCaptureFrames(const float* interleavedStereo, int32_t frameCount);
+    void clearCaptureBuffer();
 
     void updateEq(const EqBankConfig& config);
     void updateFxChain(const std::vector<FxChainNodeConfig>& chain);
 
     int32_t getKernelCount() const;
+    int32_t getActiveFxHandleCount() const;
     std::string getKernelName(int32_t index) const;
     uint32_t getKernelParamsHash(int32_t index) const;
     bool requiresAsset(int32_t index) const;
@@ -72,6 +73,7 @@ public:
 private:
     struct RuntimeInstance {
         std::string typeName;
+        std::string resolvedName;
         et_instance handle = 0;
         bool enabled = true;
         uint32_t paramsHash = 0;
@@ -81,7 +83,8 @@ private:
     void recreateEngineLocked();
     void rebuildEqInstancesLocked();
     void rebuildFxInstancesLocked();
-    uint32_t resolveKernelHash(const std::string& typeName, uint32_t fallback) const;
+    std::string resolveKernelName(const std::string& typeName) const;
+    uint32_t resolveKernelHash(const std::string& resolvedName, uint32_t fallback) const;
     void generateMonitorInput(float* left, float* right, int32_t frames);
     void analyzeSpectrum(const float* left, const float* right, int32_t frames);
 
@@ -90,21 +93,20 @@ private:
 
     et_engine engine_ = 0;
     int32_t sampleRateHz_ = 48000;
-    static constexpr uint32_t kMaxFrames = 2048;
+    static constexpr uint32_t kMaxFrames = 4096;
 
     std::atomic<bool> dspEnabled_{true};
     std::atomic<int32_t> monitorSource_{0};
     std::atomic<float> grEstimateDb_{0.0f};
+    std::atomic<int32_t> activeFxHandleCount_{0};
     double streamTimeSeconds_ = 0.0;
 
-    // Pink noise & synth state
     uint32_t noiseSeed_ = 0x12345678u;
     float b0_ = 0, b1_ = 0, b2_ = 0, b3_ = 0, b4_ = 0, b5_ = 0, b6_ = 0;
     double chordPhase_[7]{};
     int32_t chordStep_ = 0;
     int32_t chordSampleCounter_ = 0;
 
-    // PCM loop / capture ring
     std::mutex pcmMutex_;
     std::vector<float> pcmLoop_;
     size_t pcmLoopReadPos_ = 0;
@@ -112,8 +114,8 @@ private:
     size_t captureReadPos_ = 0;
     size_t captureWritePos_ = 0;
     size_t captureAvailable_ = 0;
+    bool capturePrimed_ = false;
 
-    // EQ & FX active configs
     EqBankConfig eqConfig_;
     std::vector<RuntimeInstance> eqLeftInstances_;
     std::vector<RuntimeInstance> eqRightInstances_;
@@ -121,12 +123,10 @@ private:
     std::vector<FxChainNodeConfig> fxConfig_;
     std::vector<RuntimeInstance> fxInstances_;
 
-    // Planar work buffers (2 channels * kMaxFrames)
     std::vector<float> planarBuf_;
     std::vector<float> singleChL_;
     std::vector<float> singleChR_;
 
-    // Lightweight spectrum snapshot (64 log bins in [0, 1])
     std::mutex specMutex_;
     std::array<float, 64> spectrumBins_{};
     std::vector<float> fftWindowBuf_;
