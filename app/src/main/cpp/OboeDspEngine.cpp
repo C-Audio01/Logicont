@@ -12,10 +12,10 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 }
 
 OboeDspEngine::OboeDspEngine()
-    : planarBuf_(kMaxFrames * 2, 0.0f),
+    : captureRing_(48000 * 2, 0.0f),
+      planarBuf_(kMaxFrames * 2, 0.0f),
       singleChL_(kMaxFrames, 0.0f),
       singleChR_(kMaxFrames, 0.0f),
-      captureRing_(48000 * 2, 0.0f),
       fftWindowBuf_(512, 0.0f) {}
 
 OboeDspEngine::~OboeDspEngine() {
