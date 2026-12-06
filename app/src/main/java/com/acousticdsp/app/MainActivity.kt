@@ -1,7 +1,9 @@
 package com.acousticdsp.app
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
@@ -35,6 +37,7 @@ import androidx.core.content.ContextCompat
 import com.acousticdsp.app.data.EqualizerApoParser
 import com.acousticdsp.app.model.AbSlot
 import com.acousticdsp.app.model.MonitorSourceType
+import com.acousticdsp.app.model.ShizukuAudioMode
 import com.acousticdsp.app.model.TabId
 import com.acousticdsp.app.service.DspForegroundService
 import com.acousticdsp.app.ui.screens.*
@@ -45,6 +48,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        vm.refreshRouteLabel()
         ContextCompat.startForegroundService(this, Intent(this, DspForegroundService::class.java))
 
         setContent {
@@ -57,6 +61,7 @@ class MainActivity : ComponentActivity() {
             val settings by vm.settings.collectAsState()
             val shizukuStatus by vm.shizukuStatus.collectAsState()
             val envRouteLabel by vm.envRouteLabel.collectAsState()
+            val dspDiagnostics by vm.dspDiagnostics.collectAsState()
             val monitorSource by vm.monitorSource.collectAsState()
             val monitorFileName by vm.monitorFileName.collectAsState()
             val browserKind by vm.browserKind.collectAsState()
@@ -89,12 +94,16 @@ class MainActivity : ComponentActivity() {
 
             val projectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
                 if (res.resultCode == Activity.RESULT_OK && res.data != null) {
-                    val svcIntent = Intent(context, DspForegroundService::class.java).apply {
-                        putExtra(DspForegroundService.EXTRA_RESULT_CODE, res.resultCode)
-                        putExtra(DspForegroundService.EXTRA_RESULT_DATA, res.data)
-                    }
-                    ContextCompat.startForegroundService(context, svcIntent)
-                    vm.showFeedback("内部音声キャプチャを開始しました")
+                    vm.onMediaProjectionGranted(res.resultCode, res.data!!)
+                }
+            }
+
+            val recordAudioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                if (granted) {
+                    val mpm = context.getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                } else {
+                    vm.showFeedback("内部音声キャプチャには録音権限が必要です", isError = true)
                 }
             }
 
@@ -217,17 +226,26 @@ class MainActivity : ComponentActivity() {
                             settings = settings,
                             shizukuStatus = shizukuStatus,
                             envRouteLabel = envRouteLabel,
+                            dspDiagnostics = dspDiagnostics,
                             monitorSource = monitorSource,
                             monitorFileName = monitorFileName,
                             onRequestShizuku = { vm.shizukuController.requestPermission() },
-                            onStartCaptureMode = {
-                                val mpm = context.getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                                projectionLauncher.launch(mpm.createScreenCaptureIntent())
-                            },
-                            onStopCaptureMode = {
-                                context.startService(Intent(context, DspForegroundService::class.java).apply {
-                                    action = DspForegroundService.ACTION_STOP_CAPTURE
-                                })
+                            onSelectShizukuMode = { mode ->
+                                if (mode == ShizukuAudioMode.PLAYBACK_CAPTURE) {
+                                    vm.selectShizukuMode(mode)
+                                    val hasRecPerm = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (hasRecPerm) {
+                                        val mpm = context.getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                        projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                                    } else {
+                                        recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                } else {
+                                    vm.selectShizukuMode(mode)
+                                }
                             },
                             onUpdateSettings = { vm.updateSettings(it) },
                             onExportAll = {
