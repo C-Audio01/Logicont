@@ -2,10 +2,12 @@ package com.acousticdsp.app
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.acousticdsp.app.data.EqualizerApoParser
@@ -14,6 +16,7 @@ import com.acousticdsp.app.dsp.BiquadResponseMath
 import com.acousticdsp.app.dsp.GeneratedEffeTuneCatalog
 import com.acousticdsp.app.dsp.NativeDspBridge
 import com.acousticdsp.app.model.*
+import com.acousticdsp.app.service.DspForegroundService
 import com.acousticdsp.app.service.DspStateStore
 import com.acousticdsp.app.shizuku.ShizukuAudioController
 import com.acousticdsp.app.shizuku.ShizukuStatus
@@ -73,12 +76,29 @@ class DspViewModel(application: Application) : AndroidViewModel(application) {
     private val _envRouteLabel = MutableStateFlow("Android Audio 48kHz")
     val envRouteLabel: StateFlow<String> = _envRouteLabel
 
+    private val _dspDiagnostics = MutableStateFlow("")
+    val dspDiagnostics: StateFlow<String> = _dspDiagnostics
+
     init {
         loadCustomPresetsFromPrefs()
         shizukuController.register()
         NativeDspBridge.nativeStart(_settings.value.sampleRateHz)
         syncDspEngine()
         refreshRouteLabel()
+
+        viewModelScope.launch {
+            var prevBound = false
+            shizukuStatus.collect { st ->
+                if (st.serviceBound && !prevBound) {
+                    when (_settings.value.shizukuMode) {
+                        ShizukuAudioMode.SHIZUKU_LOOPBACK -> activateShizukuLoopback(showErrorFeedback = false)
+                        ShizukuAudioMode.DYNAMICS_GLOBAL -> syncShizukuGlobalEq()
+                        ShizukuAudioMode.PLAYBACK_CAPTURE -> disableGlobalEqOnly()
+                    }
+                }
+                prevBound = st.serviceBound
+            }
+        }
 
         viewModelScope.launch {
             while (true) {
@@ -143,10 +163,17 @@ class DspViewModel(application: Application) : AndroidViewModel(application) {
         _envRouteLabel.value = "$label $khz"
     }
 
+    private fun refreshDspDiagnostics(slot: PipelineSlotState) {
+        val kernels = NativeDspBridge.nativeGetKernelCount()
+        val activeFx = NativeDspBridge.nativeGetActiveFxHandleCount()
+        val sr = NativeDspBridge.nativeGetSampleRate().takeIf { it > 0 } ?: _settings.value.sampleRateHz
+        _dspDiagnostics.value = "C++カーネル: ${kernels}種 / 有効FX: $activeFx/${slot.modules.size} (${sr}Hz)"
+    }
+
     fun showFeedback(msg: String, isError: Boolean = false) {
         _feedback.value = msg to isError
         viewModelScope.launch {
-            delay(2600)
+            delay(3000)
             if (_feedback.value?.first == msg) _feedback.value = null
         }
     }
@@ -450,6 +477,73 @@ class DspViewModel(application: Application) : AndroidViewModel(application) {
         showFeedback("EQ ${parsed.eqPresets.size}件 / FX ${parsed.fxPresets.size}件をインポートしました")
     }
 
+    fun selectShizukuMode(mode: ShizukuAudioMode) {
+        _settings.update { it.copy(shizukuMode = mode) }
+        when (mode) {
+            ShizukuAudioMode.SHIZUKU_LOOPBACK -> {
+                disableGlobalEqOnly()
+                stopForegroundCapture()
+                activateShizukuLoopback(showErrorFeedback = true)
+            }
+            ShizukuAudioMode.DYNAMICS_GLOBAL -> {
+                shizukuController.stopLoopbackCapture()
+                stopForegroundCapture()
+                syncShizukuGlobalEq()
+                showFeedback("標準グローバルEQモードへ切り替えました")
+            }
+            ShizukuAudioMode.PLAYBACK_CAPTURE -> {
+                shizukuController.stopLoopbackCapture()
+                disableGlobalEqOnly()
+            }
+        }
+    }
+
+    fun activateShizukuLoopback(showErrorFeedback: Boolean) {
+        if (!shizukuStatus.value.serviceBound) {
+            if (showErrorFeedback) showFeedback("先に「Shizuku サービス連携」を完了してください", isError = true)
+            return
+        }
+        disableGlobalEqOnly()
+        val sr = NativeDspBridge.nativeGetSampleRate().takeIf { it > 0 } ?: 48000
+        val pfd = shizukuController.startLoopbackCapture(sr)
+        if (pfd != null) {
+            selectMonitorSource(MonitorSourceType.OFF)
+            DspForegroundService.pendingLoopbackPfd.getAndSet(pfd)?.let { old -> runCatching { old.close() } }
+            val app = getApplication<Application>()
+            val svcIntent = Intent(app, DspForegroundService::class.java).apply {
+                action = DspForegroundService.ACTION_START_PIPE_CAPTURE
+            }
+            ContextCompat.startForegroundService(app, svcIntent)
+            if (showErrorFeedback) showFeedback("Shizuku排他ループバックを開始しました (${sr}Hz)")
+        } else if (showErrorFeedback) {
+            showFeedback(
+                "端末制限により排他ループバック不可 (${shizukuStatus.value.diagnostics})。標準EQまたは画面収録方式をご利用ください",
+                isError = true
+            )
+        }
+    }
+
+    fun onMediaProjectionGranted(resultCode: Int, data: Intent) {
+        _settings.update { it.copy(shizukuMode = ShizukuAudioMode.PLAYBACK_CAPTURE) }
+        shizukuController.stopLoopbackCapture()
+        disableGlobalEqOnly()
+        selectMonitorSource(MonitorSourceType.OFF)
+        val app = getApplication<Application>()
+        val svcIntent = Intent(app, DspForegroundService::class.java).apply {
+            putExtra(DspForegroundService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(DspForegroundService.EXTRA_RESULT_DATA, data)
+        }
+        ContextCompat.startForegroundService(app, svcIntent)
+        showFeedback("内部音声キャプチャを開始しました (自己UID除外・ループ防止済)")
+    }
+
+    private fun stopForegroundCapture() {
+        val app = getApplication<Application>()
+        app.startService(Intent(app, DspForegroundService::class.java).apply {
+            action = DspForegroundService.ACTION_STOP_CAPTURE
+        })
+    }
+
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val prevSr = _settings.value.sampleRateHz
         _settings.update(transform)
@@ -457,6 +551,9 @@ class DspViewModel(application: Application) : AndroidViewModel(application) {
             NativeDspBridge.nativeRestart(_settings.value.sampleRateHz)
             syncDspEngine()
             refreshRouteLabel()
+            if (_settings.value.shizukuMode == ShizukuAudioMode.SHIZUKU_LOOPBACK && shizukuStatus.value.serviceBound) {
+                activateShizukuLoopback(showErrorFeedback = false)
+            }
         }
         syncShizukuGlobalEq()
     }
@@ -465,6 +562,9 @@ class DspViewModel(application: Application) : AndroidViewModel(application) {
         NativeDspBridge.nativeRestart(_settings.value.sampleRateHz)
         syncDspEngine()
         refreshRouteLabel()
+        if (_settings.value.shizukuMode == ShizukuAudioMode.SHIZUKU_LOOPBACK && shizukuStatus.value.serviceBound) {
+            activateShizukuLoopback(showErrorFeedback = false)
+        }
         showFeedback("オーディオエンジンを再起動しました")
     }
 
@@ -587,10 +687,19 @@ class DspViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         NativeDspBridge.nativeUpdateFxChain(typeNames, enabled, hashes, paramArrays)
+        refreshDspDiagnostics(slot)
         syncShizukuGlobalEq()
     }
 
+    private fun disableGlobalEqOnly() {
+        shizukuController.applyGlobalEq(false, 0f, floatArrayOf(), floatArrayOf(), floatArrayOf())
+    }
+
     private fun syncShizukuGlobalEq() {
+        if (_settings.value.shizukuMode != ShizukuAudioMode.DYNAMICS_GLOBAL) {
+            disableGlobalEqOnly()
+            return
+        }
         val slot = currentSlot.value
         val activeBands = if (slot.chMode == ChannelMode.R) slot.bandsR else slot.bandsL
         shizukuController.applyGlobalEq(
@@ -604,11 +713,11 @@ class DspViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun saveCustomPresetsToPrefs() {
         val bundle = EqualizerApoParser.serializeBundle(_eqPresets.value, _fxPresets.value)
-        prefs.edit().putString("saved_bundle_txt", bundle).apply()
+        prefs.edit().putString("saved_bundle_txt_v2", bundle).apply()
     }
 
     private fun loadCustomPresetsFromPrefs() {
-        val saved = prefs.getString("saved_bundle_txt", null) ?: return
+        val saved = prefs.getString("saved_bundle_txt_v2", null) ?: return
         runCatching {
             val parsed = EqualizerApoParser.parseTxt(saved, "Saved")
             if (parsed.eqPresets.isNotEmpty()) _eqPresets.value = parsed.eqPresets
