@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.Process
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import rikka.shizuku.Shizuku
@@ -30,16 +32,13 @@ class ShizukuAudioController(private val context: Context) {
             .daemon(false)
             .processNameSuffix("audio_service")
             .debuggable(false)
-            .version(1)
+            .version(2)
     }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             userService = IAudioControlService.Stub.asInterface(binder)
-            _status.value = _status.value.copy(
-                serviceBound = userService != null,
-                diagnostics = runCatching { userService?.serviceDiagnostics ?: "" }.getOrDefault("")
-            )
+            refreshDiagnostics()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -67,6 +66,7 @@ class ShizukuAudioController(private val context: Context) {
     }
 
     fun unregister() {
+        stopLoopbackCapture()
         Shizuku.removeBinderReceivedListener(binderReceived)
         Shizuku.removeBinderDeadListener(binderDead)
         Shizuku.removeRequestPermissionResultListener(permListener)
@@ -84,6 +84,14 @@ class ShizukuAudioController(private val context: Context) {
         }
     }
 
+    fun refreshDiagnostics() {
+        val svc = userService
+        _status.value = _status.value.copy(
+            serviceBound = svc != null,
+            diagnostics = runCatching { svc?.serviceDiagnostics ?: "" }.getOrDefault("")
+        )
+    }
+
     fun requestPermission() {
         if (!runCatching { Shizuku.pingBinder() }.getOrDefault(false)) return
         if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
@@ -99,7 +107,22 @@ class ShizukuAudioController(private val context: Context) {
 
     fun applyGlobalEq(enabled: Boolean, preGainDb: Float, freqs: FloatArray, gains: FloatArray, qs: FloatArray): Boolean {
         val svc = userService ?: return false
-        return runCatching { svc.attachGlobalEq(enabled, preGainDb, freqs, gains, qs) }.getOrDefault(false)
+        val ok = runCatching { svc.attachGlobalEq(enabled, preGainDb, freqs, gains, qs) }.getOrDefault(false)
+        refreshDiagnostics()
+        return ok
+    }
+
+    fun startLoopbackCapture(sampleRateHz: Int): ParcelFileDescriptor? {
+        val svc = userService ?: return null
+        val pfd = runCatching { svc.startLoopbackCapture(Process.myUid(), sampleRateHz) }.getOrNull()
+        refreshDiagnostics()
+        return pfd
+    }
+
+    fun stopLoopbackCapture() {
+        val svc = userService ?: return
+        runCatching { svc.stopLoopbackCapture() }
+        refreshDiagnostics()
     }
 
     fun detectOutputRouteLabel(): String {
