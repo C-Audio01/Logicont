@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -22,6 +21,7 @@ CATEGORY_MAP = {
     "spatial": "Spatial",
 }
 
+
 def kotlin_str(s: str) -> str:
     return (
         '"'
@@ -32,7 +32,8 @@ def kotlin_str(s: str) -> str:
         + '"'
     )
 
-def to_float_list(val, count: int, enum_values: list[str] | None, kind: str) -> list[float]:
+
+def to_float_list(val, count: int, enum_values, kind: str):
     def conv(v) -> float:
         if kind == "bool":
             return 1.0 if bool(v) else 0.0
@@ -56,18 +57,24 @@ def to_float_list(val, count: int, enum_values: list[str] | None, kind: str) -> 
     single = conv(val if val is not None else 0.0)
     return [single] * count
 
-def parse_generated_header(gen_dir: Path, plugin_type: str):
+
+def parse_generated_header(gen_dir: Path, candidates: list[str]):
     if not gen_dir.exists():
         return None, None
+    patterns = []
+    for name in candidates:
+        if name:
+            patterns.append(re.compile(rf"\bstruct\s+{re.escape(name)}(?:Plugin)?Params\b"))
+            patterns.append(re.compile(rf"\bstruct\s+{re.escape(name)}\b"))
     for header in gen_dir.glob("*Params.h"):
         text = header.read_text(encoding="utf-8", errors="ignore")
-        if re.search(rf"\bstruct\s+{re.escape(plugin_type)}Params\b", text) or \
-           re.search(rf"\bstruct\s+{re.escape(plugin_type)}\b", text):
-            hash_m = re.search(r"kHash\s*=\s*(0x[0-9a-fA-F]+)u?", text)
+        if any(p.search(text) for p in patterns):
+            hash_m = re.search(r"(?:kHash|kParamsHash)\s*=\s*(0x[0-9a-fA-F]+)u?", text)
             cnt_m = re.search(r"kFloatCount\s*=\s*(\d+)u?", text)
             if hash_m and cnt_m:
                 return int(hash_m.group(1), 16), int(cnt_m.group(1))
     return None, None
+
 
 def main():
     if len(sys.argv) < 3:
@@ -83,7 +90,7 @@ def main():
     if not reg_file.exists():
         raise FileNotFoundError(f"Missing {reg_file}")
 
-    reg_text = reg_file.read_text(encoding="utf-8")
+    reg_text = re.sub(r"//.*", "", reg_file.read_text(encoding="utf-8"))
     entries = re.findall(r"EFFETUNE_PLUGIN\(\s*([A-Za-z0-9_]+)\s*,\s*([^)]+?)\s*\)", reg_text)
 
     plugins = []
@@ -96,33 +103,30 @@ def main():
             continue
 
         data = json.loads(params_path.read_text(encoding="utf-8"))
+        semantic_type = str(data.get("type") or type_name)
         fields = data.get("fields", [])
 
         parsed_fields = []
         total_floats = 0
         for f in fields:
-            name = f.get("name", "")
-            public_name = f.get("publicName", name)
-            kind = f.get("kind", "float")
-            count = int(f.get("count", 1))
+            name = str(f.get("name") or "")
+            public_name = str(f.get("publicName") or name)
+            kind = str(f.get("kind") or "float")
+            count = int(f.get("count") or 1)
             total_floats += count
 
             enum_values = f.get("values") if kind == "enum" else None
             if kind == "enum" and enum_values:
-                fmin = 0.0
-                fmax = float(max(0, len(enum_values) - 1))
-                fstep = 1.0
+                fmin, fmax, fstep = 0.0, float(max(0, len(enum_values) - 1)), 1.0
             elif kind == "bool":
-                fmin = 0.0
-                fmax = 1.0
-                fstep = 1.0
+                fmin, fmax, fstep = 0.0, 1.0, 1.0
             else:
-                fmin = float(f.get("min", 0.0))
-                fmax = float(f.get("max", 1.0))
-                fstep = float(f.get("step", 0.01))
+                fmin = float(f["min"]) if f.get("min") is not None else 0.0
+                fmax = float(f["max"]) if f.get("max") is not None else 1.0
+                fstep = float(f["step"]) if f.get("step") is not None else 0.01
 
             defaults = to_float_list(f.get("default"), count, enum_values, kind)
-            unit = f.get("unit", "")
+            unit = str(f.get("unit") or "")
             parsed_fields.append({
                 "name": name,
                 "publicName": public_name,
@@ -136,9 +140,12 @@ def main():
                 "unit": unit,
             })
 
-        hdr_hash, hdr_floats = parse_generated_header(gen_dir, type_name)
+        stripped = type_name[:-6] if type_name.endswith("Plugin") else type_name
+        hdr_hash, hdr_floats = parse_generated_header(
+            gen_dir, [type_name, semantic_type, stripped]
+        )
         plugins.append({
-            "typeName": data.get("type", type_name),
+            "typeName": type_name,
             "category": cat_label,
             "relDir": rel_dir,
             "paramsHash": hdr_hash if hdr_hash is not None else 0,
@@ -207,6 +214,7 @@ def main():
     lines.append("}")
     out_kt.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Generated {len(plugins)} EffeTune plugins -> {out_kt}")
+
 
 if __name__ == "__main__":
     main()
