@@ -12,6 +12,7 @@ object NativeDspBridge {
     external fun nativeSetMonitorSource(sourceOrdinal: Int)
     external fun nativeSetPcmLoop(interleavedStereo: FloatArray?)
     external fun nativePushCaptureFrames(interleavedStereo: FloatArray, frameCount: Int)
+    external fun nativeClearCaptureBuffer()
     external fun nativeUpdateEq(
         preGainDb: Float,
         packedL: FloatArray,
@@ -26,6 +27,7 @@ object NativeDspBridge {
         paramArrays: Array<FloatArray>
     )
     external fun nativeGetKernelCount(): Int
+    external fun nativeGetActiveFxHandleCount(): Int
     external fun nativeGetSpectrumBins(): FloatArray
     external fun nativeGetGrDb(): Float
     external fun nativeGetSampleRate(): Int
