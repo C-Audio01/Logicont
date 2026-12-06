@@ -7,7 +7,6 @@
 namespace acousticdsp {
 
 namespace {
-constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 6.28318530717958647692f;
 }
 
