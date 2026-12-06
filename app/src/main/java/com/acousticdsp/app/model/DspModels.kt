@@ -7,9 +7,11 @@ enum class PresetCategoryFilter(val label: String) { ALL("All"), FAVORITES("Favo
 enum class PresetSortMode(val label: String) { RECENT("最近使用順"), NAME("名前順"), FAVORITES("お気に入り優先") }
 enum class PresetTargetChannel { LR, L, R, L_SLASH_R }
 enum class MonitorSourceType(val ordinalVal: Int) { OFF(0), PINK_NOISE(1), WARM_CHORD(2), CUSTOM_FILE(3) }
+
 enum class ShizukuAudioMode(val label: String) {
-    DYNAMICS_GLOBAL("標準グローバルEQ (Spotify等対応)"),
-    PLAYBACK_CAPTURE("フルEffeTune内部キャプチャ (115種FX)")
+    SHIZUKU_LOOPBACK("Shizuku排他ループバック (全115種FX)"),
+    DYNAMICS_GLOBAL("標準グローバルEQ (低遅延・EQのみ)"),
+    PLAYBACK_CAPTURE("画面収録オーディオ補助 (115種FX)")
 }
 
 data class EqBand(
@@ -68,8 +70,8 @@ data class PipelineSlotState(
 )
 
 data class AppSettings(
-    val sampleRateHz: Int = 96000,
+    val sampleRateHz: Int = 48000,
     val longPressMs: Int = 400,
     val persistentNotification: Boolean = true,
-    val shizukuMode: ShizukuAudioMode = ShizukuAudioMode.DYNAMICS_GLOBAL
+    val shizukuMode: ShizukuAudioMode = ShizukuAudioMode.SHIZUKU_LOOPBACK
 )
