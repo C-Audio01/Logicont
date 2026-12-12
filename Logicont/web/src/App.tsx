@@ -1,0 +1,1763 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Sliders,
+  Layers,
+  PlusCircle,
+  Settings as SettingsIcon,
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+} from 'lucide-react';
+import type {
+  AbSlot,
+  AppSettings,
+  ChannelMode,
+  EqBand,
+  EqFirTapCount,
+  EqPhaseMode,
+  EqPreset,
+  FxPreset,
+  PipelineSlotState,
+  TabId,
+} from './types/dsp';
+import { STOCK_EQ_PRESETS, STOCK_FX_PRESETS } from './data/stockPresets';
+import { createFxModuleFromType } from './data/fxCatalog';
+import { normalizeEqFilterType } from './audio/biquadMath';
+import { normalizeEqPhaseMode, normalizeEqTapCount } from './audio/linearPhaseEq';
+import {
+  dspEngine,
+  type AudioFilePlaybackSnapshot,
+  type DspParamsSnapshot,
+  type IrInfoSnapshot,
+  type MonitorSourceType,
+} from './audio/dspEngine';
+import { downloadBinaryFile } from './audio/audioEncoders';
+import {
+  renderAudioFileOffline,
+  type OfflineExportOptions,
+  type OfflineExportProgress,
+  type OfflineExportResult,
+} from './audio/offlineRenderer';
+import {
+  downloadJsonFile,
+  downloadTextFile,
+  parseImportedPresetFile,
+  serializeBundleToJson,
+  serializeBundleToTxt,
+  serializeEqPresetToJson,
+  serializeEqPresetToTxt,
+  serializeFxPresetToJson,
+  serializeFxPresetToTxt,
+  serializePipelineToEffeTuneJson,
+} from './utils/presetIo';
+import { EqScreen } from './components/EqScreen';
+import { FxPipelineScreen } from './components/FxPipelineScreen';
+import { FxLibraryScreen } from './components/FxLibraryScreen';
+import { SettingsScreen } from './components/SettingsScreen';
+import {
+  formatTimecode,
+  type PlaylistRepeatMode,
+  type PlaylistTrack,
+} from './components/AudioPlayerExportPanel';
+import { PresetBrowserSheet } from './components/PresetBrowserSheet';
+import {
+  notifyHostDspState,
+  notifyHostSettings,
+  readHostEnvironmentInfo,
+} from './bridge/hostBridge';
+
+const STORAGE_KEY = 'acoustic_dsp_console_v1';
+
+function cloneBands(bands: EqBand[]): EqBand[] {
+  return bands.map((b) => ({ ...b }));
+}
+
+function bandsDiffer(a: EqBand[], b: EqBand[]): boolean {
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      normalizeEqFilterType(a[i].type) !== normalizeEqFilterType(b[i].type) ||
+      (a[i].enabled !== false) !== (b[i].enabled !== false) ||
+      Math.abs(a[i].freqHz - b[i].freqHz) > 0.5 ||
+      Math.abs(a[i].gainDb - b[i].gainDb) > 0.05 ||
+      Math.abs(a[i].q - b[i].q) > 0.01
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectHostConnected(): boolean {
+  return Boolean(readHostEnvironmentInfo().hostConnected);
+}
+
+function formatKhz(hz: number): string {
+  const khz = hz / 1000;
+  return Number.isInteger(khz) ? `${khz}kHz` : `${Number(khz.toFixed(1))}kHz`;
+}
+
+function cleanAudioDeviceLabel(rawLabel: string): string {
+  return rawLabel
+    .replace(/^(Default|既定)\s*[-–:]\s*/i, '')
+    .replace(/\s*\([^)]*\)\s*$/g, '')
+    .trim();
+}
+
+function makeInitialSlotA(): PipelineSlotState {
+  const eq = STOCK_EQ_PRESETS[1]; // Harman IE 2019 Target
+  const fx = STOCK_FX_PRESETS[1]; // Analog Tube Headphone Stage
+  return {
+    preGainDb: eq.preGainDb,
+    preGainLocked: false,
+    eqLocked: false,
+    chMode: 'L+R',
+    eqPhaseMode: eq.phaseMode ?? 'linear',
+    eqTapCount: eq.tapCount ?? 8193,
+    lastEditedChannel: 'L',
+    bandsL: cloneBands(eq.bandsL),
+    bandsR: cloneBands(eq.bandsR ?? eq.bandsL),
+    selectedBandIndex: 1,
+    activeEqPresetId: eq.id,
+    activeEqPresetName: eq.name,
+    eqModified: false,
+    modules: fx.modules.map((m) => ({ ...m, params: { ...m.params } })),
+    activeFxPresetId: fx.id,
+    activeFxPresetName: fx.name,
+    fxModified: false,
+  };
+}
+
+function makeInitialSlotB(): PipelineSlotState {
+  const eq = STOCK_EQ_PRESETS[0]; // Flat Reference
+  const fx = STOCK_FX_PRESETS[0]; // Transparent Mastering Bus
+  return {
+    preGainDb: eq.preGainDb,
+    preGainLocked: false,
+    eqLocked: false,
+    chMode: 'L+R',
+    eqPhaseMode: eq.phaseMode ?? 'linear',
+    eqTapCount: eq.tapCount ?? 8193,
+    lastEditedChannel: 'L',
+    bandsL: cloneBands(eq.bandsL),
+    bandsR: cloneBands(eq.bandsR ?? eq.bandsL),
+    selectedBandIndex: 0,
+    activeEqPresetId: eq.id,
+    activeEqPresetName: eq.name,
+    eqModified: false,
+    modules: fx.modules.map((m) => ({ ...m, params: { ...m.params } })),
+    activeFxPresetId: fx.id,
+    activeFxPresetName: fx.name,
+    fxModified: false,
+  };
+}
+
+interface PersistedState {
+  eqPresets: EqPreset[];
+  fxPresets: FxPreset[];
+  slotA: PipelineSlotState;
+  slotB: PipelineSlotState;
+  abSlot: AbSlot;
+  dspEnabled: boolean;
+  settings: AppSettings;
+}
+
+function sanitizeBands(raw: unknown, fallback: EqBand[]): EqBand[] {
+  if (!Array.isArray(raw) || raw.length === 0) return fallback;
+  const valid = raw.filter(
+    (b): b is EqBand =>
+      Boolean(b) &&
+      typeof b === 'object' &&
+      typeof (b as EqBand).freqHz === 'number' &&
+      Number.isFinite((b as EqBand).freqHz) &&
+      typeof (b as EqBand).gainDb === 'number' &&
+      Number.isFinite((b as EqBand).gainDb) &&
+      typeof (b as EqBand).q === 'number' &&
+      Number.isFinite((b as EqBand).q)
+  );
+  return valid.length > 0 ? valid : fallback;
+}
+
+function migrateSlot(
+  raw: Partial<PipelineSlotState> | undefined,
+  fallback: PipelineSlotState
+): PipelineSlotState {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const bandsL = sanitizeBands(raw.bandsL, fallback.bandsL);
+  const bandsR = sanitizeBands(raw.bandsR, fallback.bandsR);
+  const modules = Array.isArray(raw.modules)
+    ? raw.modules.filter((m) => Boolean(m) && typeof m === 'object' && typeof m.type === 'string')
+    : fallback.modules;
+  const chMode: ChannelMode =
+    raw.chMode === 'L' || raw.chMode === 'R' || raw.chMode === 'L+R' ? raw.chMode : fallback.chMode;
+  return {
+    ...fallback,
+    ...raw,
+    preGainDb: typeof raw.preGainDb === 'number' && Number.isFinite(raw.preGainDb) ? raw.preGainDb : fallback.preGainDb,
+    selectedBandIndex:
+      typeof raw.selectedBandIndex === 'number' && Number.isFinite(raw.selectedBandIndex)
+        ? raw.selectedBandIndex
+        : fallback.selectedBandIndex,
+    chMode,
+    eqPhaseMode: normalizeEqPhaseMode(raw.eqPhaseMode),
+    eqTapCount: normalizeEqTapCount(raw.eqTapCount),
+    bandsL,
+    bandsR,
+    modules,
+    eqLocked: typeof raw.eqLocked === 'boolean' ? raw.eqLocked : false,
+    lastEditedChannel: raw.lastEditedChannel === 'R' ? 'R' : 'L',
+  };
+}
+
+function buildCleanSlotForStorage(
+  slot: PipelineSlotState,
+  eqPresets: EqPreset[],
+  fxPresets: FxPreset[]
+): PipelineSlotState {
+  let result = slot;
+  if (slot.eqModified && slot.activeEqPresetId) {
+    const eq = eqPresets.find((p) => p.id === slot.activeEqPresetId);
+    if (eq) {
+      if (eq.targetChannel === 'L') {
+        result = {
+          ...result,
+          preGainDb: slot.preGainLocked ? slot.preGainDb : eq.preGainDb,
+          chMode: 'L',
+          lastEditedChannel: 'L',
+          bandsL: cloneBands(eq.bandsL),
+          eqModified: false,
+        };
+      } else if (eq.targetChannel === 'R') {
+        const rBands = cloneBands(eq.bandsR ?? eq.bandsL);
+        result = {
+          ...result,
+          preGainDb: slot.preGainLocked ? slot.preGainDb : eq.preGainDb,
+          chMode: 'R',
+          lastEditedChannel: 'R',
+          bandsR: rBands,
+          eqModified: false,
+        };
+      } else {
+        const hasSeparateR = eq.bandsR !== null;
+        result = {
+          ...result,
+          preGainDb: slot.preGainLocked ? slot.preGainDb : eq.preGainDb,
+          chMode: hasSeparateR ? 'L' : 'L+R',
+          lastEditedChannel: 'L',
+          bandsL: cloneBands(eq.bandsL),
+          bandsR: cloneBands(eq.bandsR ?? eq.bandsL),
+          eqModified: false,
+        };
+      }
+    }
+  }
+  if (result.fxModified && result.activeFxPresetId) {
+    const fx = fxPresets.find((p) => p.id === result.activeFxPresetId);
+    if (fx) {
+      result = {
+        ...result,
+        modules: fx.modules.map((m) => ({
+          ...m,
+          id: `fx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          params: { ...m.params },
+        })),
+        fxModified: false,
+      };
+    }
+  }
+  return result;
+}
+
+function loadInitialState(): PersistedState {
+  const defaults: PersistedState = {
+    eqPresets: STOCK_EQ_PRESETS,
+    fxPresets: STOCK_FX_PRESETS,
+    slotA: makeInitialSlotA(),
+    slotB: makeInitialSlotB(),
+    abSlot: 'A',
+    dspEnabled: true,
+    settings: {
+      sampleRateHz: 96000,
+      longPressMs: 400,
+      persistentNotification: true,
+    },
+  };
+
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<PersistedState> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults;
+    const rawLongPress = parsed.settings?.longPressMs;
+    const validLongPress: 250 | 400 | 600 =
+      rawLongPress === 250 || rawLongPress === 400 || rawLongPress === 600 ? rawLongPress : 400;
+    const validSampleRate: 48000 | 96000 =
+      parsed.settings?.sampleRateHz === 48000 ? 48000 : 96000;
+    const validEqPresets = Array.isArray(parsed.eqPresets)
+      ? parsed.eqPresets.filter(
+          (p): p is EqPreset =>
+            Boolean(p) && typeof p === 'object' && typeof p.name === 'string' && Array.isArray(p.bandsL) && p.bandsL.length > 0
+        )
+      : defaults.eqPresets;
+    const validFxPresets = Array.isArray(parsed.fxPresets)
+      ? parsed.fxPresets.filter(
+          (p): p is FxPreset =>
+            Boolean(p) && typeof p === 'object' && typeof p.name === 'string' && Array.isArray(p.modules)
+        )
+      : defaults.fxPresets;
+
+    return {
+      eqPresets: validEqPresets.length > 0 ? validEqPresets : defaults.eqPresets,
+      fxPresets: validFxPresets.length > 0 ? validFxPresets : defaults.fxPresets,
+      slotA: migrateSlot(parsed.slotA, defaults.slotA),
+      slotB: migrateSlot(parsed.slotB, defaults.slotB),
+      abSlot: parsed.abSlot === 'B' ? 'B' : 'A',
+      dspEnabled: typeof parsed.dspEnabled === 'boolean' ? parsed.dspEnabled : true,
+      settings: {
+        sampleRateHz: validSampleRate,
+        longPressMs: validLongPress,
+        persistentNotification:
+          typeof parsed.settings?.persistentNotification === 'boolean'
+            ? parsed.settings.persistentNotification
+            : true,
+      },
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export default function App() {
+  const initial = useMemo(() => loadInitialState(), []);
+
+  const [activeTab, setActiveTab] = useState<TabId>('eq');
+  const [abSlot, setAbSlot] = useState<AbSlot>(initial.abSlot);
+  const [dspEnabled, setDspEnabled] = useState<boolean>(initial.dspEnabled);
+  const [slotA, setSlotA] = useState<PipelineSlotState>(initial.slotA);
+  const [slotB, setSlotB] = useState<PipelineSlotState>(initial.slotB);
+  const [eqPresets, setEqPresets] = useState<EqPreset[]>(initial.eqPresets);
+  const [fxPresets, setFxPresets] = useState<FxPreset[]>(initial.fxPresets);
+  const [settings, setSettings] = useState<AppSettings>(initial.settings);
+
+  const [browserKind, setBrowserKind] = useState<'eq' | 'fx' | null>(null);
+  const [monitorSource, setMonitorSource] = useState<{
+    type: MonitorSourceType;
+    fileName: string | null;
+  }>({ type: 'off', fileName: null });
+  const [feedbackMsg, setFeedbackMsg] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  const [envRouteDisplay, setEnvRouteDisplay] = useState<string>(() => {
+    const hostInfo = readHostEnvironmentInfo();
+    const sr = hostInfo.sampleRateHz ?? dspEngine.probeEnvironmentSampleRate();
+    if (hostInfo.routeLabel) {
+      return `${hostInfo.routeLabel} ${formatKhz(sr)}`;
+    }
+    const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+    return `${isAndroid ? 'Android Audio' : 'System Audio'} ${formatKhz(sr)}`;
+  });
+  const [shizukuConnected, setShizukuConnected] = useState<boolean>(() =>
+    detectHostConnected()
+  );
+
+  // Batch 4: Playlist, Playback Transport & Offline Export State
+  const [playlist, setPlaylist] = useState<PlaylistTrack[]>([]);
+  const [activeTrackIndex, setActiveTrackIndex] = useState<number>(-1);
+  const [repeatMode, setRepeatMode] = useState<PlaylistRepeatMode>('all');
+  const [playbackSnap, setPlaybackSnap] = useState<AudioFilePlaybackSnapshot>(() =>
+    dspEngine.getPlaybackSnapshot()
+  );
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [exportProgress, setExportProgress] = useState<OfflineExportProgress | null>(null);
+  const [lastExportSummary, setLastExportSummary] = useState<OfflineExportResult | null>(null);
+
+  const playlistRef = useRef<PlaylistTrack[]>(playlist);
+  const activeTrackIdxRef = useRef<number>(activeTrackIndex);
+  const repeatModeRef = useRef<PlaylistRepeatMode>(repeatMode);
+  playlistRef.current = playlist;
+  activeTrackIdxRef.current = activeTrackIndex;
+  repeatModeRef.current = repeatMode;
+
+  const currentSlot = abSlot === 'A' ? slotA : slotB;
+  const setCurrentSlot = (updater: (prev: PipelineSlotState) => PipelineSlotState) => {
+    if (abSlot === 'A') {
+      setSlotA(updater);
+    } else {
+      setSlotB(updater);
+    }
+  };
+
+  const showFeedback = (text: string, isError = false) => {
+    setFeedbackMsg({ text, isError });
+    window.setTimeout(() => {
+      setFeedbackMsg((prev) => (prev?.text === text ? null : prev));
+    }, 2600);
+  };
+
+  // Detect connected audio output device, sample rate, and optional native host environment
+  useEffect(() => {
+    let active = true;
+    const refreshEnvironment = async () => {
+      const hostInfo = readHostEnvironmentInfo();
+      const sr = hostInfo.sampleRateHz ?? dspEngine.probeEnvironmentSampleRate();
+      const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+      let deviceLabel = hostInfo.routeLabel || (isAndroid ? 'Android Audio' : 'System Audio');
+
+      if (
+        !hostInfo.routeLabel &&
+        typeof navigator !== 'undefined' &&
+        navigator.mediaDevices?.enumerateDevices
+      ) {
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const outputs = devices.filter((d) => d.kind === 'audiooutput');
+          const labeled =
+            outputs.find((d) => d.deviceId === 'default' && d.label.trim().length > 0) ??
+            outputs.find((d) => d.label.trim().length > 0);
+          if (labeled) {
+            const cleaned = cleanAudioDeviceLabel(labeled.label);
+            if (cleaned.length > 0) {
+              deviceLabel = cleaned;
+            }
+          }
+        } catch {
+          // ignore device enumeration errors
+        }
+      }
+
+      if (active) {
+        setEnvRouteDisplay(`${deviceLabel} ${formatKhz(sr)}`);
+        setShizukuConnected(Boolean(hostInfo.hostConnected));
+      }
+    };
+
+    void refreshEnvironment();
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const handleDeviceChange = () => {
+      void refreshEnvironment();
+    };
+    mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+    return () => {
+      active = false;
+      mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
+    };
+  }, [monitorSource.type]);
+
+  // Persist committed preset state (never auto-save un-updated preset modifications)
+  useEffect(() => {
+    try {
+      const payload: PersistedState = {
+        eqPresets,
+        fxPresets,
+        slotA: buildCleanSlotForStorage(slotA, eqPresets, fxPresets),
+        slotB: buildCleanSlotForStorage(slotB, eqPresets, fxPresets),
+        abSlot,
+        dspEnabled,
+        settings,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [eqPresets, fxPresets, slotA, slotB, abSlot, dspEnabled, settings]);
+
+  // Sync preferred sample rate & settings to DSP engine (and passive host bridge if present)
+  useEffect(() => {
+    dspEngine.setPreferredSampleRate(settings.sampleRateHz);
+    notifyHostSettings(settings);
+  }, [settings]);
+
+  // Sync real-time Web Audio DSP engine (including whenever source starts)
+  useEffect(() => {
+    const snapshot = {
+      dspEnabled,
+      preGainDb: currentSlot.preGainDb,
+      chMode: currentSlot.chMode,
+      eqPhaseMode: currentSlot.eqPhaseMode,
+      eqTapCount: currentSlot.eqTapCount,
+      bandsL: currentSlot.bandsL,
+      bandsR: currentSlot.bandsR,
+      modules: currentSlot.modules,
+    };
+    dspEngine.updateDspState(snapshot);
+    notifyHostDspState(snapshot);
+  }, [
+    dspEnabled,
+    currentSlot.preGainDb,
+    currentSlot.chMode,
+    currentSlot.eqPhaseMode,
+    currentSlot.eqTapCount,
+    currentSlot.bandsL,
+    currentSlot.bandsR,
+    currentSlot.modules,
+    monitorSource.type,
+    monitorSource.fileName,
+  ]);
+
+  // EQ handlers
+  const handleUpdateBand = (index: number, patch: Partial<EqBand>) => {
+    setCurrentSlot((prev) => {
+      if (prev.eqLocked) return prev;
+      if (prev.chMode === 'L+R') {
+        const refBands = prev.lastEditedChannel === 'R' ? prev.bandsR : prev.bandsL;
+        const targetVal = { ...refBands[index], ...patch };
+        const nextL = prev.bandsL.map((b, i) => (i === index ? { ...targetVal } : b));
+        const nextR = prev.bandsR.map((b, i) => (i === index ? { ...targetVal } : b));
+        return {
+          ...prev,
+          bandsL: nextL,
+          bandsR: nextR,
+          eqModified: true,
+        };
+      } else if (prev.chMode === 'L') {
+        const nextL = prev.bandsL.map((b, i) => (i === index ? { ...b, ...patch } : b));
+        return {
+          ...prev,
+          bandsL: nextL,
+          lastEditedChannel: 'L',
+          eqModified: true,
+        };
+      } else {
+        const nextR = prev.bandsR.map((b, i) => (i === index ? { ...b, ...patch } : b));
+        return {
+          ...prev,
+          bandsR: nextR,
+          lastEditedChannel: 'R',
+          eqModified: true,
+        };
+      }
+    });
+  };
+
+  const handleAddBand = () => {
+    setCurrentSlot((prev) => {
+      if (prev.eqLocked) return prev;
+      const activeList =
+        prev.chMode === 'R'
+          ? prev.bandsR
+          : prev.chMode === 'L'
+          ? prev.bandsL
+          : prev.lastEditedChannel === 'R'
+          ? prev.bandsR
+          : prev.bandsL;
+      if (activeList.length >= 32) return prev;
+
+      const lastBand = activeList[activeList.length - 1];
+      const nextFreq = lastBand ? Math.min(18000, Math.round(lastBand.freqHz * 1.25)) : 1000;
+      const newBand: EqBand = {
+        id: `b_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        type: 'PK',
+        enabled: true,
+        freqHz: nextFreq >= 18000 ? 1000 : nextFreq,
+        gainDb: 0,
+        q: 1.41,
+      };
+
+      if (prev.chMode === 'L+R') {
+        const nextL = [...prev.bandsL, { ...newBand }];
+        const nextR = [...prev.bandsR, { ...newBand, id: `${newBand.id}_r` }];
+        return {
+          ...prev,
+          bandsL: nextL,
+          bandsR: nextR,
+          selectedBandIndex: nextL.length - 1,
+          eqModified: true,
+        };
+      }
+      if (prev.chMode === 'L') {
+        const nextL = [...prev.bandsL, newBand];
+        return {
+          ...prev,
+          bandsL: nextL,
+          selectedBandIndex: nextL.length - 1,
+          lastEditedChannel: 'L',
+          eqModified: true,
+        };
+      }
+      const nextR = [...prev.bandsR, newBand];
+      return {
+        ...prev,
+        bandsR: nextR,
+        selectedBandIndex: nextR.length - 1,
+        lastEditedChannel: 'R',
+        eqModified: true,
+      };
+    });
+  };
+
+  const handleDeleteBand = (index: number) => {
+    setCurrentSlot((prev) => {
+      if (prev.eqLocked) return prev;
+      if (prev.chMode === 'L+R') {
+        if (prev.bandsL.length <= 1 || prev.bandsR.length <= 1) return prev;
+        const nextL = prev.bandsL.filter((_, i) => i !== index);
+        const nextR = prev.bandsR.filter((_, i) => i !== index);
+        return {
+          ...prev,
+          bandsL: nextL,
+          bandsR: nextR,
+          selectedBandIndex: Math.min(prev.selectedBandIndex, Math.max(0, nextL.length - 1)),
+          eqModified: true,
+        };
+      }
+      if (prev.chMode === 'L') {
+        if (prev.bandsL.length <= 1) return prev;
+        const nextL = prev.bandsL.filter((_, i) => i !== index);
+        return {
+          ...prev,
+          bandsL: nextL,
+          selectedBandIndex: Math.min(prev.selectedBandIndex, Math.max(0, nextL.length - 1)),
+          lastEditedChannel: 'L',
+          eqModified: true,
+        };
+      }
+      if (prev.bandsR.length <= 1) return prev;
+      const nextR = prev.bandsR.filter((_, i) => i !== index);
+      return {
+        ...prev,
+        bandsR: nextR,
+        selectedBandIndex: Math.min(prev.selectedBandIndex, Math.max(0, nextR.length - 1)),
+        lastEditedChannel: 'R',
+        eqModified: true,
+      };
+    });
+  };
+
+  const handleChangeEqPhaseMode = (mode: EqPhaseMode) => {
+    setCurrentSlot((prev) => ({
+      ...prev,
+      eqPhaseMode: mode,
+      eqModified: true,
+    }));
+  };
+
+  const handleChangeEqTapCount = (taps: EqFirTapCount) => {
+    setCurrentSlot((prev) => ({
+      ...prev,
+      eqTapCount: taps,
+      eqModified: true,
+    }));
+  };
+
+  const handleChangeChannelMode = (mode: ChannelMode) => {
+    setCurrentSlot((prev) => ({
+      ...prev,
+      chMode: mode,
+      lastEditedChannel: mode === 'L' ? 'L' : mode === 'R' ? 'R' : prev.lastEditedChannel,
+    }));
+  };
+
+  const handleApplyEqPreset = (id: string) => {
+    const preset = eqPresets.find((p) => p.id === id);
+    if (!preset) return;
+    const now = Date.now();
+    setEqPresets((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, lastUsedEpochMs: now } : p))
+    );
+    setCurrentSlot((prev) => {
+      if (preset.targetChannel === 'L') {
+        return {
+          ...prev,
+          preGainDb: prev.preGainLocked ? prev.preGainDb : preset.preGainDb,
+          chMode: 'L',
+          eqPhaseMode: preset.phaseMode ?? prev.eqPhaseMode,
+          eqTapCount: preset.tapCount ?? prev.eqTapCount,
+          lastEditedChannel: 'L',
+          bandsL: cloneBands(preset.bandsL),
+          selectedBandIndex: Math.min(prev.selectedBandIndex, Math.max(0, preset.bandsL.length - 1)),
+          activeEqPresetId: preset.id,
+          activeEqPresetName: preset.name,
+          eqModified: false,
+        };
+      }
+      if (preset.targetChannel === 'R') {
+        const rBands = cloneBands(preset.bandsR ?? preset.bandsL);
+        return {
+          ...prev,
+          preGainDb: prev.preGainLocked ? prev.preGainDb : preset.preGainDb,
+          chMode: 'R',
+          eqPhaseMode: preset.phaseMode ?? prev.eqPhaseMode,
+          eqTapCount: preset.tapCount ?? prev.eqTapCount,
+          lastEditedChannel: 'R',
+          bandsR: rBands,
+          selectedBandIndex: Math.min(prev.selectedBandIndex, Math.max(0, rBands.length - 1)),
+          activeEqPresetId: preset.id,
+          activeEqPresetName: preset.name,
+          eqModified: false,
+        };
+      }
+      const hasSeparateR = preset.bandsR !== null;
+      return {
+        ...prev,
+        preGainDb: prev.preGainLocked ? prev.preGainDb : preset.preGainDb,
+        chMode: hasSeparateR ? 'L' : 'L+R',
+        eqPhaseMode: preset.phaseMode ?? prev.eqPhaseMode,
+        eqTapCount: preset.tapCount ?? prev.eqTapCount,
+        lastEditedChannel: 'L',
+        bandsL: cloneBands(preset.bandsL),
+        bandsR: cloneBands(preset.bandsR ?? preset.bandsL),
+        selectedBandIndex: Math.min(prev.selectedBandIndex, Math.max(0, preset.bandsL.length - 1)),
+        activeEqPresetId: preset.id,
+        activeEqPresetName: preset.name,
+        eqModified: false,
+      };
+    });
+    setBrowserKind(null);
+  };
+
+  const handleUpdateEqPreset = () => {
+    if (!currentSlot.activeEqPresetId) return;
+    const target = eqPresets.find((p) => p.id === currentSlot.activeEqPresetId);
+    if (!target) return;
+
+    const now = Date.now();
+    const hasSeparateLR = bandsDiffer(currentSlot.bandsL, currentSlot.bandsR);
+    let nextTargetChannel = target.targetChannel ?? 'L+R';
+    let nextBandsL = cloneBands(currentSlot.bandsL);
+    let nextBandsR: EqBand[] | null = null;
+
+    if (target.targetChannel === 'L' && currentSlot.chMode === 'L') {
+      nextTargetChannel = 'L';
+      nextBandsL = cloneBands(currentSlot.bandsL);
+      nextBandsR = null;
+    } else if (target.targetChannel === 'R' && currentSlot.chMode === 'R') {
+      nextTargetChannel = 'R';
+      nextBandsL = cloneBands(currentSlot.bandsR);
+      nextBandsR = cloneBands(currentSlot.bandsR);
+    } else if (hasSeparateLR) {
+      nextTargetChannel = 'L/R';
+      nextBandsL = cloneBands(currentSlot.bandsL);
+      nextBandsR = cloneBands(currentSlot.bandsR);
+    } else {
+      nextTargetChannel = 'L+R';
+      nextBandsL = cloneBands(currentSlot.bandsL);
+      nextBandsR = null;
+    }
+
+    setEqPresets((prev) =>
+      prev.map((p) =>
+        p.id === target.id
+          ? {
+              ...p,
+              preGainDb: currentSlot.preGainDb,
+              targetChannel: nextTargetChannel,
+              phaseMode: currentSlot.eqPhaseMode,
+              tapCount: currentSlot.eqTapCount,
+              bandsL: nextBandsL,
+              bandsR: nextBandsR,
+              lastUsedEpochMs: now,
+            }
+          : p
+      )
+    );
+    setCurrentSlot((prev) => ({ ...prev, eqModified: false }));
+    showFeedback(`EQプリセット「${target.name}」を更新しました`);
+  };
+
+  // FX Pipeline handlers
+  const handleApplyFxPreset = (id: string) => {
+    const preset = fxPresets.find((p) => p.id === id);
+    if (!preset) return;
+    const now = Date.now();
+    setFxPresets((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, lastUsedEpochMs: now } : p))
+    );
+    setCurrentSlot((prev) => ({
+      ...prev,
+      modules: preset.modules.map((m) => ({
+        ...m,
+        id: `fx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        params: { ...m.params },
+      })),
+      activeFxPresetId: preset.id,
+      activeFxPresetName: preset.name,
+      fxModified: false,
+    }));
+    setBrowserKind(null);
+  };
+
+  const handleUpdateFxPreset = () => {
+    if (!currentSlot.activeFxPresetId) return;
+    const target = fxPresets.find((p) => p.id === currentSlot.activeFxPresetId);
+    if (!target) return;
+
+    const now = Date.now();
+    const clonedModules = currentSlot.modules.map((m) => ({
+      ...m,
+      params: { ...m.params },
+    }));
+
+    setFxPresets((prev) =>
+      prev.map((p) =>
+        p.id === target.id
+          ? {
+              ...p,
+              modules: clonedModules,
+              lastUsedEpochMs: now,
+            }
+          : p
+      )
+    );
+    setCurrentSlot((prev) => ({ ...prev, fxModified: false }));
+    showFeedback(`FXプリセット「${target.name}」を更新しました`);
+  };
+
+  const handleAddFxModule = (type: string) => {
+    setCurrentSlot((prev) => {
+      const newMod = createFxModuleFromType(type);
+      return {
+        ...prev,
+        modules: [...prev.modules, newMod],
+        fxModified: true,
+      };
+    });
+    showFeedback(`「${type}」をパイプラインに追加しました`);
+  };
+
+  const handleAddSection = () => {
+    setCurrentSlot((prev) => {
+      const sectionCount = prev.modules.filter((m) => m.type === 'Section').length;
+      const newMod = createFxModuleFromType('Section');
+      newMod.sectionLabel = `Section ${sectionCount + 1}`;
+      return {
+        ...prev,
+        modules: [...prev.modules, newMod],
+        fxModified: true,
+      };
+    });
+  };
+
+  const handleUpdateSectionLabel = (id: string, label: string) => {
+    setCurrentSlot((prev) => ({
+      ...prev,
+      modules: prev.modules.map((m) => (m.id === id ? { ...m, sectionLabel: label } : m)),
+      fxModified: true,
+    }));
+  };
+
+  const handleLoadIrFile = async (id: string, file: File): Promise<IrInfoSnapshot | null> => {
+    const res = await dspEngine.loadIrFileForModule(id, file);
+    if (!res.ok) {
+      showFeedback(res.error ?? `IR「${file.name}」の読込に失敗しました`, true);
+      return null;
+    }
+    setCurrentSlot((prev) => ({
+      ...prev,
+      modules: prev.modules.map((m) => (m.id === id ? { ...m, irFileName: file.name } : m)),
+      fxModified: true,
+    }));
+    showFeedback(`IR「${file.name}」を読み込みました`);
+    return res.info ?? null;
+  };
+
+  // Preset Browser actions
+  const handleSaveCustomPreset = (name: string) => {
+    const now = Date.now();
+    if (browserKind === 'eq') {
+      const isSingleL = currentSlot.chMode === 'L';
+      const isSingleR = currentSlot.chMode === 'R';
+      const newEq: EqPreset = {
+        id: `eq_custom_${now}`,
+        name,
+        category: 'Custom',
+        isFavorite: false,
+        lastUsedEpochMs: now,
+        preGainDb: currentSlot.preGainDb,
+        targetChannel: isSingleL ? 'L' : isSingleR ? 'R' : 'L+R',
+        phaseMode: currentSlot.eqPhaseMode,
+        tapCount: currentSlot.eqTapCount,
+        bandsL: cloneBands(isSingleR ? currentSlot.bandsR : currentSlot.bandsL),
+        bandsR: isSingleR ? cloneBands(currentSlot.bandsR) : null,
+      };
+      setEqPresets((prev) => [newEq, ...prev]);
+      setCurrentSlot((prev) => ({
+        ...prev,
+        activeEqPresetId: newEq.id,
+        activeEqPresetName: newEq.name,
+        eqModified: false,
+      }));
+      showFeedback(`EQプリセット「${name}」を保存しました`);
+    } else if (browserKind === 'fx') {
+      const newFx: FxPreset = {
+        id: `fx_custom_${now}`,
+        name,
+        category: 'Custom',
+        isFavorite: false,
+        lastUsedEpochMs: now,
+        modules: currentSlot.modules.map((m) => ({ ...m, params: { ...m.params } })),
+      };
+      setFxPresets((prev) => [newFx, ...prev]);
+      setCurrentSlot((prev) => ({
+        ...prev,
+        activeFxPresetId: newFx.id,
+        activeFxPresetName: newFx.name,
+        fxModified: false,
+      }));
+      showFeedback(`FXプリセット「${name}」を保存しました`);
+    }
+  };
+
+  const handleDeletePreset = (id: string) => {
+    if (browserKind === 'eq') {
+      const target = eqPresets.find((p) => p.id === id);
+      setEqPresets((prev) => prev.filter((p) => p.id !== id));
+      setSlotA((prev) =>
+        prev.activeEqPresetId === id
+          ? { ...prev, activeEqPresetId: null, eqModified: true }
+          : prev
+      );
+      setSlotB((prev) =>
+        prev.activeEqPresetId === id
+          ? { ...prev, activeEqPresetId: null, eqModified: true }
+          : prev
+      );
+      if (target) showFeedback(`「${target.name}」を削除しました`);
+    } else if (browserKind === 'fx') {
+      const target = fxPresets.find((p) => p.id === id);
+      setFxPresets((prev) => prev.filter((p) => p.id !== id));
+      setSlotA((prev) =>
+        prev.activeFxPresetId === id
+          ? { ...prev, activeFxPresetId: null, fxModified: true }
+          : prev
+      );
+      setSlotB((prev) =>
+        prev.activeFxPresetId === id
+          ? { ...prev, activeFxPresetId: null, fxModified: true }
+          : prev
+      );
+      if (target) showFeedback(`「${target.name}」を削除しました`);
+    }
+  };
+
+  const handleExportAllBundle = () => {
+    const content = serializeBundleToTxt(eqPresets, fxPresets);
+    const dateStr = new Date().toISOString().slice(0, 10);
+    downloadTextFile(`dsp_backup_${dateStr}.txt`, content);
+    showFeedback('全EQ・FXプリセットを.txtで書き出しました');
+  };
+
+  const handleExportAllBundleJson = () => {
+    const content = serializeBundleToJson(eqPresets, fxPresets);
+    const dateStr = new Date().toISOString().slice(0, 10);
+    downloadJsonFile(`dsp_backup_${dateStr}`, content, '.effetune_preset');
+    showFeedback('全EQ・FXプリセットを.effetune_preset (JSON) で書き出しました');
+  };
+
+  const handleExportCurrentPipelineJson = () => {
+    const now = Date.now();
+    const hasSepLR = bandsDiffer(currentSlot.bandsL, currentSlot.bandsR);
+    const eqSnapshot: EqPreset = {
+      id: currentSlot.activeEqPresetId ?? `eq_live_${now}`,
+      name: currentSlot.activeEqPresetName,
+      category: 'Custom',
+      isFavorite: false,
+      lastUsedEpochMs: now,
+      preGainDb: currentSlot.preGainDb,
+      targetChannel: hasSepLR ? 'L/R' : 'L+R',
+      phaseMode: currentSlot.eqPhaseMode,
+      tapCount: currentSlot.eqTapCount,
+      bandsL: cloneBands(currentSlot.bandsL),
+      bandsR: hasSepLR ? cloneBands(currentSlot.bandsR) : null,
+    };
+    const fxSnapshot: FxPreset = {
+      id: currentSlot.activeFxPresetId ?? `fx_live_${now}`,
+      name: currentSlot.activeFxPresetName,
+      category: 'Custom',
+      isFavorite: false,
+      lastUsedEpochMs: now,
+      modules: currentSlot.modules.map((m) => ({ ...m, params: { ...m.params } })),
+    };
+    const pipelineName = `${currentSlot.activeEqPresetName} + ${currentSlot.activeFxPresetName}`;
+    const content = serializePipelineToEffeTuneJson(pipelineName, eqSnapshot, fxSnapshot);
+    downloadJsonFile(
+      `slot_${abSlot}_${new Date().toISOString().slice(0, 10)}`,
+      content,
+      '.effetune_preset'
+    );
+    showFeedback(`Slot ${abSlot} の現在チェーンを .effetune_preset で書き出しました`);
+  };
+
+  const handleExportKindAll = () => {
+    const dateStr = new Date().toISOString().slice(0, 10);
+    if (browserKind === 'eq') {
+      const content = serializeBundleToTxt(eqPresets, []);
+      downloadTextFile(`eq_presets_${dateStr}.txt`, content);
+      showFeedback(`EQプリセット ${eqPresets.length}件を.txtで書き出しました`);
+    } else if (browserKind === 'fx') {
+      const content = serializeBundleToTxt([], fxPresets);
+      downloadTextFile(`fx_presets_${dateStr}.txt`, content);
+      showFeedback(`FXプリセット ${fxPresets.length}件を.txtで書き出しました`);
+    }
+  };
+
+  const handleExportKindAllJson = () => {
+    const dateStr = new Date().toISOString().slice(0, 10);
+    if (browserKind === 'eq') {
+      const content = serializeBundleToJson(eqPresets, []);
+      downloadJsonFile(`eq_presets_${dateStr}`, content, '.effetune_preset');
+      showFeedback(`EQプリセット ${eqPresets.length}件をJSONで書き出しました`);
+    } else if (browserKind === 'fx') {
+      const content = serializeBundleToJson([], fxPresets);
+      downloadJsonFile(`fx_presets_${dateStr}`, content, '.effetune_preset');
+      showFeedback(`FXプリセット ${fxPresets.length}件をJSONで書き出しました`);
+    }
+  };
+
+  const handleDownloadSingle = (id: string) => {
+    if (browserKind === 'eq') {
+      const target = eqPresets.find((p) => p.id === id);
+      if (target) {
+        downloadTextFile(`${target.name}.txt`, serializeEqPresetToTxt(target));
+        showFeedback(`「${target.name}.txt」を保存しました`);
+      }
+    } else if (browserKind === 'fx') {
+      const target = fxPresets.find((p) => p.id === id);
+      if (target) {
+        downloadTextFile(`${target.name}.txt`, serializeFxPresetToTxt(target));
+        showFeedback(`「${target.name}.txt」を保存しました`);
+      }
+    }
+  };
+
+  const handleDownloadSingleJson = (id: string) => {
+    if (browserKind === 'eq') {
+      const target = eqPresets.find((p) => p.id === id);
+      if (target) {
+        downloadJsonFile(target.name, serializeEqPresetToJson(target), '.effetune_preset');
+        showFeedback(`「${target.name}.effetune_preset」を保存しました`);
+      }
+    } else if (browserKind === 'fx') {
+      const target = fxPresets.find((p) => p.id === id);
+      if (target) {
+        downloadJsonFile(target.name, serializeFxPresetToJson(target), '.effetune_preset');
+        showFeedback(`「${target.name}.effetune_preset」を保存しました`);
+      }
+    }
+  };
+
+  const handleImportTxt = async (file: File) => {
+    try {
+      const text = await file.text();
+      const imported = parseImportedPresetFile(text, file.name);
+      const eqCount = imported.eqPresets.length;
+      const fxCount = imported.fxPresets.length;
+      if (eqCount === 0 && fxCount === 0) {
+        showFeedback('インポート可能なプリセットが見つかりませんでした', true);
+        return;
+      }
+
+      if (eqCount > 0) {
+        setEqPresets((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          const unique = imported.eqPresets.map((p) =>
+            existingIds.has(p.id)
+              ? { ...p, id: `${p.id}_${Math.random().toString(36).slice(2, 6)}` }
+              : p
+          );
+          return [...unique, ...prev];
+        });
+      }
+      if (fxCount > 0) {
+        setFxPresets((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          const unique = imported.fxPresets.map((p) =>
+            existingIds.has(p.id)
+              ? { ...p, id: `${p.id}_${Math.random().toString(36).slice(2, 6)}` }
+              : p
+          );
+          return [...unique, ...prev];
+        });
+      }
+
+      const skippedSuffix =
+        imported.skippedPlugins && imported.skippedPlugins.length > 0
+          ? `（未対応除外: ${imported.skippedPlugins.slice(0, 4).join(', ')}）`
+          : '';
+      showFeedback(`EQ ${eqCount}件 / FX ${fxCount}件をインポートしました${skippedSuffix}`);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'プリセットの解析に失敗しました。形式 (.txt / .effetune_preset) を確認してください';
+      showFeedback(msg, true);
+    }
+  };
+
+  // Sync repeat mode to dspEngine loop flag
+  useEffect(() => {
+    dspEngine.setAudioFileLoop(repeatMode === 'one');
+  }, [repeatMode]);
+
+  // Poll live audio file playback position while custom_file is active
+  useEffect(() => {
+    if (monitorSource.type !== 'custom_file') {
+      setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+      return;
+    }
+    let raf = 0;
+    let lastTick = 0;
+    const poll = (ts: number) => {
+      if (ts - lastTick >= 80) {
+        lastTick = ts;
+        setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+      }
+      raf = requestAnimationFrame(poll);
+    };
+    raf = requestAnimationFrame(poll);
+    return () => cancelAnimationFrame(raf);
+  }, [monitorSource.type, monitorSource.fileName, activeTrackIndex]);
+
+  const loadTrackByIndex = useCallback(
+    async (index: number, listOverride?: PlaylistTrack[], autoPlay = true) => {
+      const list = listOverride ?? playlistRef.current;
+      if (index < 0 || index >= list.length) return;
+      const track = list[index];
+      setActiveTrackIndex(index);
+      const loopOne = repeatModeRef.current === 'one';
+      const res = await dspEngine.loadAudioFile(track.file, { loop: loopOne, autoPlay });
+      setMonitorSource(dspEngine.getSource());
+      setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+      if (!res.ok) {
+        showFeedback(`「${track.name}」をデコードできませんでした`, true);
+        return;
+      }
+      setPlaylist((prev) =>
+        prev.map((item) =>
+          item.id === track.id
+            ? {
+                ...item,
+                durationSec: res.durationSec > 0 ? res.durationSec : item.durationSec,
+                nativeSampleRate: res.nativeSampleRate ?? item.nativeSampleRate,
+                channels: res.channels,
+              }
+            : item
+        )
+      );
+    },
+    []
+  );
+
+  // Continuous playlist auto-advance on track end
+  useEffect(() => {
+    dspEngine.setOnTrackEnded(() => {
+      const list = playlistRef.current;
+      const idx = activeTrackIdxRef.current;
+      const mode = repeatModeRef.current;
+      if (list.length === 0 || idx < 0) return;
+      if (mode === 'one') {
+        void loadTrackByIndex(idx, list, true);
+      } else if (idx + 1 < list.length) {
+        void loadTrackByIndex(idx + 1, list, true);
+      } else if (mode === 'all') {
+        void loadTrackByIndex(0, list, true);
+      } else {
+        setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+      }
+    });
+    return () => {
+      dspEngine.setOnTrackEnded(null);
+    };
+  }, [loadTrackByIndex]);
+
+  const handleAddPlaylistFiles = (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    if (arr.length === 0) return;
+    const now = Date.now();
+    const added: PlaylistTrack[] = arr.map((f, i) => ({
+      id: `trk_${now}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+      file: f,
+      name: f.name,
+      durationSec: null,
+      nativeSampleRate: null,
+      channels: null,
+    }));
+    const nextList = [...playlistRef.current, ...added];
+    const startIdx = playlistRef.current.length;
+    setPlaylist(nextList);
+    if (monitorSource.type !== 'custom_file' || activeTrackIndex < 0) {
+      void loadTrackByIndex(startIdx, nextList, true);
+    } else {
+      showFeedback(`${added.length}曲をプレイリストに追加しました`);
+    }
+  };
+
+  const handleRemoveTrack = (index: number) => {
+    const prev = playlistRef.current;
+    if (index < 0 || index >= prev.length) return;
+    const next = prev.filter((_, i) => i !== index);
+    setPlaylist(next);
+    if (next.length === 0) {
+      setActiveTrackIndex(-1);
+      if (monitorSource.type === 'custom_file') {
+        dspEngine.stopSource();
+        setMonitorSource(dspEngine.getSource());
+        setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+      }
+      return;
+    }
+    if (index === activeTrackIndex) {
+      const nextIdx = Math.min(index, next.length - 1);
+      void loadTrackByIndex(nextIdx, next, playbackSnap.isPlaying);
+    } else if (index < activeTrackIndex) {
+      setActiveTrackIndex(activeTrackIndex - 1);
+    }
+  };
+
+  const handleClearPlaylist = () => {
+    setPlaylist([]);
+    setActiveTrackIndex(-1);
+    if (monitorSource.type === 'custom_file') {
+      dspEngine.stopSource();
+      setMonitorSource(dspEngine.getSource());
+      setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+    }
+  };
+
+  const handleTogglePlayPause = () => {
+    if (monitorSource.type === 'custom_file' && playbackSnap.hasFile) {
+      dspEngine.toggleAudioFilePlayback();
+      setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+      return;
+    }
+    if (playlist.length > 0) {
+      const targetIdx = activeTrackIndex >= 0 && activeTrackIndex < playlist.length ? activeTrackIndex : 0;
+      void loadTrackByIndex(targetIdx, playlist, true);
+    }
+  };
+
+  const handleStopPlayback = () => {
+    dspEngine.stopSource();
+    setMonitorSource(dspEngine.getSource());
+    setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+  };
+
+  const handlePrevTrack = () => {
+    if (playlist.length === 0) return;
+    if (playbackSnap.currentTimeSec > 3.0) {
+      dspEngine.seekAudioFile(0);
+      setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+      return;
+    }
+    const prevIdx = activeTrackIndex > 0 ? activeTrackIndex - 1 : playlist.length - 1;
+    void loadTrackByIndex(prevIdx, playlist, true);
+  };
+
+  const handleNextTrack = () => {
+    if (playlist.length === 0) return;
+    const nextIdx = (activeTrackIndex + 1) % playlist.length;
+    void loadTrackByIndex(nextIdx, playlist, true);
+  };
+
+  const handleSeek = (sec: number) => {
+    dspEngine.seekAudioFile(sec);
+    setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+  };
+
+  const handleCycleRepeatMode = () => {
+    setRepeatMode((prev) => (prev === 'all' ? 'one' : prev === 'one' ? 'off' : 'all'));
+  };
+
+  const buildCurrentDspSnapshot = (): DspParamsSnapshot => ({
+    dspEnabled,
+    preGainDb: currentSlot.preGainDb,
+    chMode: currentSlot.chMode,
+    eqPhaseMode: currentSlot.eqPhaseMode,
+    eqTapCount: currentSlot.eqTapCount,
+    bandsL: currentSlot.bandsL,
+    bandsR: currentSlot.bandsR,
+    modules: currentSlot.modules,
+  });
+
+  const runOfflineExportSingle = async (file: File, options: OfflineExportOptions) => {
+    if (isExporting) return;
+    setIsExporting(true);
+    setExportProgress({ stage: 'decoding', percent: 2, message: `準備中: ${file.name}` });
+    try {
+      const result = await renderAudioFileOffline(
+        file,
+        buildCurrentDspSnapshot(),
+        options,
+        dspEngine.getCustomIrBuffersSnapshot(),
+        (prog) => setExportProgress(prog)
+      );
+      downloadBinaryFile(result.data, result.filename, result.mimeType);
+      setLastExportSummary(result);
+      showFeedback(
+        `書き出し完了: ${result.filename} (${(result.byteLength / (1024 * 1024)).toFixed(2)} MB)`
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'オフライン書き出しに失敗しました';
+      showFeedback(`書き出しエラー: ${msg}`, true);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleExportCurrentTrack = (options: OfflineExportOptions) => {
+    if (activeTrackIndex < 0 || activeTrackIndex >= playlist.length) {
+      showFeedback('書き出すトラックを選択してください', true);
+      return;
+    }
+    void runOfflineExportSingle(playlist[activeTrackIndex].file, options);
+  };
+
+  const handleExportPickedFile = (file: File, options: OfflineExportOptions) => {
+    void runOfflineExportSingle(file, options);
+  };
+
+  const handleExportPlaylistBatch = async (options: OfflineExportOptions) => {
+    if (isExporting || playlist.length === 0) return;
+    setIsExporting(true);
+    let completed = 0;
+    try {
+      const snapshot = buildCurrentDspSnapshot();
+      const irMap = dspEngine.getCustomIrBuffersSnapshot();
+      for (let i = 0; i < playlist.length; i++) {
+        const track = playlist[i];
+        const result = await renderAudioFileOffline(
+          track.file,
+          snapshot,
+          options,
+          irMap,
+          (prog) => {
+            const overallPct = Math.round(((i + prog.percent / 100) / playlist.length) * 100);
+            setExportProgress({
+              stage: prog.stage,
+              percent: overallPct,
+              message: `[${i + 1}/${playlist.length}] ${prog.message}`,
+            });
+          }
+        );
+        downloadBinaryFile(result.data, result.filename, result.mimeType);
+        setLastExportSummary(result);
+        completed++;
+      }
+      showFeedback(`プレイリスト ${completed}曲の一括書き出しが完了しました`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '一括書き出し中にエラーが発生しました';
+      showFeedback(`一括書き出しエラー (${completed}/${playlist.length}完了): ${msg}`, true);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleSelectMonitorSource = (source: MonitorSourceType, file?: File) => {
+    if (source === 'off') {
+      dspEngine.stopSource();
+    } else if (source === 'sine_wave') {
+      dspEngine.startSineWave(1000);
+    } else if (source === 'pink_noise') {
+      dspEngine.startPinkNoise();
+    } else if (source === 'warm_chord') {
+      dspEngine.startWarmChord();
+    } else if (source === 'custom_file' && file) {
+      handleAddPlaylistFiles([file]);
+      return;
+    }
+    setMonitorSource(dspEngine.getSource());
+    setPlaybackSnap(dspEngine.getPlaybackSnapshot());
+  };
+
+  const handleRestartEngine = () => {
+    dspEngine.restartEngine();
+    dspEngine.updateDspState({
+      dspEnabled,
+      preGainDb: currentSlot.preGainDb,
+      chMode: currentSlot.chMode,
+      eqPhaseMode: currentSlot.eqPhaseMode,
+      eqTapCount: currentSlot.eqTapCount,
+      bandsL: currentSlot.bandsL,
+      bandsR: currentSlot.bandsR,
+      modules: currentSlot.modules,
+    });
+    setMonitorSource(dspEngine.getSource());
+  };
+
+  return (
+    <div className="h-full min-h-0 supports-[height:100dvh]:h-[100dvh] w-full bg-[#111317] text-[#F2F4F7] flex justify-center overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      <div className="w-full max-w-[1040px] h-full flex flex-col bg-[#111317] lg:border-x lg:border-[#232730]">
+        {/* Persistent Top Header (Read-Only Environment Status + A/B & DSP Master) */}
+        <header className="h-12 px-3.5 bg-[#16191E] border-b border-[#232730] flex items-center justify-between gap-2 shrink-0">
+          {/* Left: Environment Audio Route & Shizuku Link Status (Non-tappable) */}
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 py-1.5 select-none">
+              <span
+                className={`w-1.5 h-1.5 shrink-0 ${
+                  dspEnabled ? 'bg-[#4FA3C7]' : 'bg-[#636B78]'
+                }`}
+              />
+              <span className="text-[12px] font-tnum font-medium text-[#F2F4F7] truncate">
+                {envRouteDisplay}
+              </span>
+            </div>
+
+            <div
+              className={`h-7 px-2 rounded-[4px] border text-[11px] font-tnum flex items-center whitespace-nowrap shrink-0 select-none ${
+                shizukuConnected
+                  ? 'bg-[#1A313D] border-[#4FA3C7] text-[#4FA3C7]'
+                  : 'bg-[#2B2316] border-[#C99E52] text-[#C99E52]'
+              }`}
+            >
+              {shizukuConnected ? 'Shizuku 連携済' : 'Shizuku 未連携'}
+            </div>
+          </div>
+
+          {/* Right: A/B toggle button + DSP ON master bypass toggle */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAbSlot((prev) => (prev === 'A' ? 'B' : 'A'))}
+              className="h-8 px-2.5 rounded-[4px] bg-[#1C2027] hover:bg-[#232730] text-[12px] font-tnum flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <span className={abSlot === 'A' ? 'text-[#4FA3C7] font-semibold' : 'text-[#636B78]'}>
+                A
+              </span>
+              <span className="text-[#636B78]">/</span>
+              <span className={abSlot === 'B' ? 'text-[#4FA3C7] font-semibold' : 'text-[#636B78]'}>
+                B
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setDspEnabled((v) => !v)}
+              className={`h-8 px-2.5 rounded-[4px] border text-[12px] font-tnum font-medium whitespace-nowrap shrink-0 transition-colors ${
+                dspEnabled
+                  ? 'bg-[#1A313D] border-[#4FA3C7] text-[#F2F4F7]'
+                  : 'bg-[#1C2027] border-[#232730] text-[#636B78]'
+              }`}
+            >
+              {dspEnabled ? 'DSP ON' : 'BYPASS'}
+            </button>
+          </div>
+        </header>
+
+        {/* Feedback Toast Banner */}
+        {feedbackMsg && (
+          <div
+            className={`px-3.5 py-2 border-b text-[12px] shrink-0 ${
+              feedbackMsg.isError
+                ? 'bg-[#2B2316] border-[#C99E52] text-[#C99E52]'
+                : 'bg-[#1A313D] border-[#4FA3C7] text-[#F2F4F7]'
+            }`}
+          >
+            {feedbackMsg.text}
+          </div>
+        )}
+
+        {/* Main Screen Content */}
+        <main className="flex-1 min-h-0 p-3 overflow-hidden">
+          {activeTab === 'eq' && (
+            <EqScreen
+              activePresetId={currentSlot.activeEqPresetId}
+              activePresetName={currentSlot.activeEqPresetName}
+              eqPresetCount={eqPresets.length}
+              isModified={currentSlot.eqModified}
+              preGainDb={currentSlot.preGainDb}
+              preGainLocked={currentSlot.preGainLocked}
+              eqLocked={currentSlot.eqLocked}
+              chMode={currentSlot.chMode}
+              eqPhaseMode={currentSlot.eqPhaseMode}
+              eqTapCount={currentSlot.eqTapCount}
+              lastEditedChannel={currentSlot.lastEditedChannel}
+              bandsL={currentSlot.bandsL}
+              bandsR={currentSlot.bandsR}
+              selectedBandIndex={currentSlot.selectedBandIndex}
+              sampleRateHz={settings.sampleRateHz}
+              longPressMs={settings.longPressMs}
+              isMonitoring={monitorSource.type !== 'off'}
+              onOpenPresetBrowser={() => setBrowserKind('eq')}
+              onUpdatePreset={handleUpdateEqPreset}
+              onSelectBand={(idx) =>
+                setCurrentSlot((prev) => ({ ...prev, selectedBandIndex: idx }))
+              }
+              onUpdateBand={handleUpdateBand}
+              onAddBand={handleAddBand}
+              onDeleteBand={handleDeleteBand}
+              onChangePreGain={(nextDb) =>
+                setCurrentSlot((prev) => ({
+                  ...prev,
+                  preGainDb: nextDb,
+                  eqModified: true,
+                }))
+              }
+              onTogglePreGainLock={() =>
+                setCurrentSlot((prev) => ({
+                  ...prev,
+                  preGainLocked: !prev.preGainLocked,
+                }))
+              }
+              onToggleEqLock={() =>
+                setCurrentSlot((prev) => ({
+                  ...prev,
+                  eqLocked: !prev.eqLocked,
+                }))
+              }
+              onChangeChannelMode={handleChangeChannelMode}
+              onChangeEqPhaseMode={handleChangeEqPhaseMode}
+              onChangeEqTapCount={handleChangeEqTapCount}
+            />
+          )}
+
+          {activeTab === 'fx_view' && (
+            <FxPipelineScreen
+              activePresetId={currentSlot.activeFxPresetId}
+              activePresetName={currentSlot.activeFxPresetName}
+              fxPresetCount={fxPresets.length}
+              isModified={currentSlot.fxModified}
+              modules={currentSlot.modules}
+              longPressMs={settings.longPressMs}
+              isMonitoring={monitorSource.type !== 'off'}
+              onOpenPresetBrowser={() => setBrowserKind('fx')}
+              onUpdatePreset={handleUpdateFxPreset}
+              onOpenLibrary={() => setActiveTab('fx_pick')}
+              onAddSection={handleAddSection}
+              onUpdateSectionLabel={handleUpdateSectionLabel}
+              onToggleAllExpand={() =>
+                setCurrentSlot((prev) => {
+                  const anyExpanded = prev.modules.some((m) => m.expanded);
+                  return {
+                    ...prev,
+                    modules: prev.modules.map((m) => ({ ...m, expanded: !anyExpanded })),
+                  };
+                })
+              }
+              onToggleExpand={(id) =>
+                setCurrentSlot((prev) => ({
+                  ...prev,
+                  modules: prev.modules.map((m) =>
+                    m.id === id ? { ...m, expanded: !m.expanded } : m
+                  ),
+                }))
+              }
+              onToggleLock={(id) =>
+                setCurrentSlot((prev) => ({
+                  ...prev,
+                  modules: prev.modules.map((m) =>
+                    m.id === id ? { ...m, locked: !m.locked } : m
+                  ),
+                }))
+              }
+              onToggleEnabled={(id) =>
+                setCurrentSlot((prev) => ({
+                  ...prev,
+                  modules: prev.modules.map((m) =>
+                    m.id === id ? { ...m, enabled: !m.enabled } : m
+                  ),
+                  fxModified: true,
+                }))
+              }
+              onDeleteModule={(id) =>
+                setCurrentSlot((prev) => ({
+                  ...prev,
+                  modules: prev.modules.filter((m) => m.id !== id),
+                  fxModified: true,
+                }))
+              }
+              onReorderModules={(fromIdx, toIdx) =>
+                setCurrentSlot((prev) => {
+                  const next = [...prev.modules];
+                  const [moved] = next.splice(fromIdx, 1);
+                  next.splice(toIdx, 0, moved);
+                  return { ...prev, modules: next, fxModified: true };
+                })
+              }
+              onUpdateParam={(id, key, value) =>
+                setCurrentSlot((prev) => ({
+                  ...prev,
+                  modules: prev.modules.map((m) =>
+                    m.id === id && !m.locked
+                      ? { ...m, params: { ...m.params, [key]: value } }
+                      : m
+                  ),
+                  fxModified: true,
+                }))
+              }
+              onLoadIrFile={handleLoadIrFile}
+            />
+          )}
+
+          {activeTab === 'fx_pick' && (
+            <FxLibraryScreen
+              addedModuleTypes={currentSlot.modules.map((m) => m.type)}
+              onAddModule={handleAddFxModule}
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <SettingsScreen
+              settings={settings}
+              dspEnabled={dspEnabled}
+              shizukuConnected={shizukuConnected}
+              envRouteLabel={envRouteDisplay}
+              monitorSource={monitorSource}
+              playlist={playlist}
+              activeTrackIndex={activeTrackIndex}
+              repeatMode={repeatMode}
+              playback={playbackSnap}
+              isExporting={isExporting}
+              exportProgress={exportProgress}
+              lastExportSummary={lastExportSummary}
+              onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+              onExportAll={handleExportAllBundle}
+              onExportAllJson={handleExportAllBundleJson}
+              onExportCurrentPipelineJson={handleExportCurrentPipelineJson}
+              onImportTxt={handleImportTxt}
+              onRestartEngine={handleRestartEngine}
+              onSelectMonitorSource={handleSelectMonitorSource}
+              onAddPlaylistFiles={handleAddPlaylistFiles}
+              onSelectTrack={(idx) => void loadTrackByIndex(idx, playlist, true)}
+              onRemoveTrack={handleRemoveTrack}
+              onClearPlaylist={handleClearPlaylist}
+              onTogglePlayPause={handleTogglePlayPause}
+              onStopPlayback={handleStopPlayback}
+              onPrevTrack={handlePrevTrack}
+              onNextTrack={handleNextTrack}
+              onSeek={handleSeek}
+              onCycleRepeatMode={handleCycleRepeatMode}
+              onExportCurrentTrack={handleExportCurrentTrack}
+              onExportPickedFile={handleExportPickedFile}
+              onExportPlaylistBatch={handleExportPlaylistBatch}
+            />
+          )}
+        </main>
+
+        {/* Compact Mini Transport Bar (visible whenever a playlist track is loaded) */}
+        {playlist.length > 0 && activeTrackIndex >= 0 && playlist[activeTrackIndex] && (
+          <div className="h-9 px-3 bg-[#16191E] border-t border-[#232730] flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                aria-label="前の曲"
+                onClick={handlePrevTrack}
+                className="w-6 h-6 rounded-[3px] bg-[#1C2027] hover:bg-[#232730] text-[#A1A8B3] hover:text-[#F2F4F7] flex items-center justify-center"
+              >
+                <SkipBack className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                aria-label={playbackSnap.isPlaying ? '一時停止' : '再生'}
+                onClick={handleTogglePlayPause}
+                className="w-7 h-6 rounded-[3px] bg-[#1A313D] border border-[#4FA3C7] text-[#F2F4F7] flex items-center justify-center"
+              >
+                {playbackSnap.isPlaying ? (
+                  <Pause className="w-3 h-3" />
+                ) : (
+                  <Play className="w-3 h-3" />
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="次の曲"
+                onClick={handleNextTrack}
+                className="w-6 h-6 rounded-[3px] bg-[#1C2027] hover:bg-[#232730] text-[#A1A8B3] hover:text-[#F2F4F7] flex items-center justify-center"
+              >
+                <SkipForward className="w-3 h-3" />
+              </button>
+            </div>
+            <span className="text-[11px] font-medium text-[#F2F4F7] truncate max-w-[34%]">
+              {playlist[activeTrackIndex].name}
+            </span>
+            <div className="relative flex-1 h-4 flex items-center min-w-[60px]">
+              <div className="w-full h-1 bg-[#0D0F12] rounded-[2px] overflow-hidden">
+                <div
+                  className="h-full bg-[#4FA3C7]"
+                  style={{
+                    width: `${
+                      playbackSnap.durationSec > 0
+                        ? Math.min(100, (playbackSnap.currentTimeSec / playbackSnap.durationSec) * 100)
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+              <input
+                type="range"
+                aria-label="ミニシークバー"
+                min={0}
+                max={playbackSnap.durationSec > 0 ? playbackSnap.durationSec : 1}
+                step={0.1}
+                value={
+                  playbackSnap.durationSec > 0
+                    ? Math.min(playbackSnap.durationSec, playbackSnap.currentTimeSec)
+                    : 0
+                }
+                disabled={!playbackSnap.hasFile || playbackSnap.durationSec <= 0}
+                onChange={(e) => handleSeek(parseFloat(e.target.value))}
+                className="dsp-slider absolute inset-0 w-full bg-transparent"
+              />
+            </div>
+            <span className="text-[10px] font-tnum text-[#A1A8B3] whitespace-nowrap shrink-0">
+              {formatTimecode(playbackSnap.currentTimeSec)} /{' '}
+              {formatTimecode(playbackSnap.durationSec || playlist[activeTrackIndex].durationSec || 0)}
+            </span>
+          </div>
+        )}
+
+        {/* Bottom Navigation (4 Tabs: EQ, FX, Select, Option) */}
+        <nav className="h-14 bg-[#16191E] border-t border-[#232730] grid grid-cols-4 shrink-0">
+          {(
+            [
+              { id: 'eq', label: 'EQ', Icon: Sliders },
+              { id: 'fx_view', label: 'FX', Icon: Layers },
+              { id: 'fx_pick', label: 'Select', Icon: PlusCircle },
+              { id: 'settings', label: 'Option', Icon: SettingsIcon },
+            ] as const
+          ).map(({ id, label, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={`flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  active
+                    ? 'bg-[#1C2027] text-[#4FA3C7]'
+                    : 'text-[#A1A8B3] hover:text-[#F2F4F7]'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span className="text-[11px] font-medium whitespace-nowrap">{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      {/* Preset Browser Bottom Sheet (EQ & FX with switcher & .txt I/O) */}
+      <PresetBrowserSheet
+        open={browserKind !== null}
+        kind={browserKind ?? 'eq'}
+        eqPresets={eqPresets}
+        fxPresets={fxPresets}
+        activeEqPresetId={currentSlot.activeEqPresetId}
+        activeFxPresetId={currentSlot.activeFxPresetId}
+        onSwitchKind={(nextKind) => setBrowserKind(nextKind)}
+        onClose={() => setBrowserKind(null)}
+        onApplyPreset={(id) => {
+          if (browserKind === 'eq') handleApplyEqPreset(id);
+          else if (browserKind === 'fx') handleApplyFxPreset(id);
+        }}
+        onToggleFavorite={(id) => {
+          if (browserKind === 'eq') {
+            setEqPresets((prev) =>
+              prev.map((p) => (p.id === id ? { ...p, isFavorite: !p.isFavorite } : p))
+            );
+          } else if (browserKind === 'fx') {
+            setFxPresets((prev) =>
+              prev.map((p) => (p.id === id ? { ...p, isFavorite: !p.isFavorite } : p))
+            );
+          }
+        }}
+        onDownloadSingle={handleDownloadSingle}
+        onDownloadSingleJson={handleDownloadSingleJson}
+        onDeletePreset={handleDeletePreset}
+        onSaveCustom={handleSaveCustomPreset}
+        onExportAll={handleExportKindAll}
+        onExportAllJson={handleExportKindAllJson}
+        onImportTxt={handleImportTxt}
+      />
+    </div>
+  );
+}
