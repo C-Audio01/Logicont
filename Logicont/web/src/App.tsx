@@ -1463,7 +1463,7 @@ export default function App() {
               bandsL={currentSlot.bandsL}
               bandsR={currentSlot.bandsR}
               selectedBandIndex={currentSlot.selectedBandIndex}
-              sampleRateHz={settings.sampleRateHz === 'auto' ? (hostInfo.sampleRateHz || 48000) : settings.sampleRateHz}
+sampleRateHz={settings.sampleRateHz === 'auto' ? (readHostEnvironmentInfo().sampleRateHz || 48000) : settings.sampleRateHz}
               longPressMs={settings.longPressMs}
               isMonitoring={monitorSource.type !== 'off'}
               onOpenPresetBrowser={() => setBrowserKind('eq')}
