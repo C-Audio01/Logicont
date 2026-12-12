@@ -139,7 +139,7 @@ class ProjectMediaGranter(private val context: Context) {
                         err = t
                     } finally {
                         mainHandler.removeCallbacks(timeoutRunnable)
-                        cleanup(this@object)
+                      cleanup(connection)
                         if (completed.compareAndSet(false, true)) {
                             val localFallback = allowed || isProjectMediaAllowedLocally(context)
                             mainHandler.post {
