@@ -273,8 +273,8 @@ class AudioCaptureDspService : Service() {
         val hwRate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 48000
         val prefRate = DspStateStore.currentSettings.sampleRateHz
 
-        val candidateRates = linkedSetOf(prefRate, hwRate, 48000, 44100)
-        val candidateEncodings = intArrayOf(AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT)
+       val candidateRates = linkedSetOf(hwRate, 48000, 44100)
+        val candidateEncodings = intArrayOf(AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_FLOAT)
 
         for (sr in candidateRates) {
             for (enc in candidateEncodings) {
@@ -283,9 +283,8 @@ class AudioCaptureDspService : Service() {
                 if (recMinBuf <= 0 || trkMinBuf <= 0) continue
 
                 val bytesPerFrame = if (enc == AudioFormat.ENCODING_PCM_FLOAT) 8 else 4
-                val targetFrames = max(512, (sr * 0.02).toInt())
-                val bufBytes = max(max(recMinBuf, trkMinBuf), targetFrames * bytesPerFrame * 2)
-
+                val targetFrames = max(2048, (sr * 0.10).toInt())
+                val bufBytes = max(max(recMinBuf, trkMinBuf) * 2, targetFrames * bytesPerFrame)
                 var rec: AudioRecord? = null
                 var trk: AudioTrack? = null
                 try {
