@@ -30,7 +30,7 @@ import {
   SpectrumAnalyzerCanvas,
   StereoGoniometerCanvas,
 } from './AnalyzerCanvases';
-
+import { LongPressRangeSlider } from './LongPressRangeSlider';
 interface FxPipelineScreenProps {
   activePresetId: string | null;
   activePresetName: string;
