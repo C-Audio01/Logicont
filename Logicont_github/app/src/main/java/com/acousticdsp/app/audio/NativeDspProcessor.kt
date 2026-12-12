@@ -1502,7 +1502,7 @@ private class CassetteNode(override val id: String, override val type: String, p
 }
 
 private class NoiseBlenderNode(override val id: String, override val type: String, private val sr: Int) : FxNode64 {
-    private val rng = FastRng(0x9b1e3411); private val hp = StereoBiquad(); private val lp = StereoBiquad()
+   private val rng = FastRng(0x9b1e3411.toInt()); private val hp = StereoBiquad(); private val lp = StereoBiquad()
     private val pL = DoubleArray(7); private val pR = DoubleArray(7); private var brL = 0.0; private var brR = 0.0; private var blL = 0.0; private var blR = 0.0
     private var col = 1; private var lvl = 0.008; private var wid = 0.85; private var dryG = 1.0; private var uHp = false; private var uLp = false
     override fun updateParams(params: Map<String, Double>) {
