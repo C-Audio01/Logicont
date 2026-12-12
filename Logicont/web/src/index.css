@@ -1,0 +1,99 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --dsp-bg: #111317;
+    --dsp-surface-1: #16191E;
+    --dsp-surface-2: #1C2027;
+    --dsp-well: #0D0F12;
+    --dsp-hairline: #232730;
+    --dsp-grid: #1E222A;
+    --dsp-zero-db: #323846;
+    --dsp-cyan: #4FA3C7;
+    --dsp-cyan-dim: #1A313D;
+    --dsp-amber: #C99E52;
+    --dsp-amber-dim: #2B2316;
+    --dsp-text-primary: #F2F4F7;
+    --dsp-text-secondary: #A1A8B3;
+    --dsp-text-tertiary: #636B78;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: #111317;
+    color: #F2F4F7;
+    font-family: 'IBM Plex Sans JP', -apple-system, BlinkMacSystemFont, sans-serif;
+    overscroll-behavior: none;
+  }
+}
+
+.font-tnum {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Custom restrained scrollbars matching precision hardware */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0D0F12;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #232730;
+  border-radius: 2px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #323846;
+}
+
+/* Custom precision flat range slider ONLY for FX expanded module sliders */
+input[type='range'].dsp-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 20px;
+  margin: 0;
+  background: transparent;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type='range'].dsp-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+input[type='range'].dsp-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 18px;
+  border-radius: 2px;
+  background: #F2F4F7;
+  border: 1px solid #4FA3C7;
+  cursor: pointer;
+}
+
+input[type='range'].dsp-slider:disabled::-webkit-slider-thumb {
+  background: #636B78;
+  border-color: #323846;
+  cursor: not-allowed;
+}
+
+input[type='range'].dsp-slider::-moz-range-thumb {
+  width: 10px;
+  height: 18px;
+  border-radius: 2px;
+  background: #F2F4F7;
+  border: 1px solid #4FA3C7;
+  cursor: pointer;
+}

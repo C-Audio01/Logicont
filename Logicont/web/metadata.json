@@ -1,0 +1,6 @@
+{
+  "name": "AcousticDSP — Global Parametric EQ & Effect Pipeline",
+  "description": "Precision hardware-inspired global parametric equalizer, EffeTune-style modular effect pipeline, and JSON preset management console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
