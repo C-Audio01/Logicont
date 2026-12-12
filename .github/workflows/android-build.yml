@@ -15,36 +15,52 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Find project roots
+        id: find_roots
+        run: |
+          SETTINGS_PATH=$(find . -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
+          if [ -z "$SETTINGS_PATH" ]; then
+            echo "settings.gradle.kts が見つかりませんでした。"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS_PATH")
+          WEB_DIR="$PROJECT_DIR/web"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "web_dir=$WEB_DIR" >> "$GITHUB_OUTPUT"
+          echo "Detected Android root: $PROJECT_DIR"
+          echo "Detected Web root: $WEB_DIR"
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Web UI and copy to Android assets
+        working-directory: ${{ steps.find_roots.outputs.web_dir }}
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+          rm -rf ../app/src/main/assets/web
+          mkdir -p ../app/src/main/assets/web
+          cp -r dist/* ../app/src/main/assets/web/
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
-
-      - name: Find Gradle root
-        id: find_root
-        run: |
-          SETTINGS_PATH=$(find . -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
-          if [ -z "$SETTINGS_PATH" ]; then
-            echo "settings.gradle.kts が見つかりませんでした。現在のファイル一覧:"
-            find . -maxdepth 3 -not -path '*/.git*'
-            exit 1
-          fi
-          PROJECT_DIR=$(dirname "$SETTINGS_PATH")
-          echo "Detected Gradle root: $PROJECT_DIR"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          gradle-version: "8.10.2"
 
       - name: Build Debug APK
-        working-directory: ${{ steps.find_root.outputs.project_dir }}
+        working-directory: ${{ steps.find_roots.outputs.project_dir }}
         run: gradle assembleDebug --stacktrace
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: Logicont-debug-apk
-          path: ${{ steps.find_root.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.find_roots.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
