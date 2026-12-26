@@ -1,11 +1,12 @@
-name: Build Logicont APK
+name: Build & Release Logicont APK
 
 on:
   push:
     branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -15,14 +16,44 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find project roots
+      - name: Prepare source tree (auto-unzip uploaded ZIP if needed)
         id: find_roots
         run: |
-          SETTINGS_PATH=$(find . -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
+          WORK_DIR="$GITHUB_WORKSPACE"
+          SETTINGS_PATH=$(find "$WORK_DIR" -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 || true)
+
           if [ -z "$SETTINGS_PATH" ]; then
-            echo "settings.gradle.kts が見つかりませんでした。"
+            echo "Unpacked project not found; looking for ZIP archive..."
+            OUTER_ZIP=$(ls -t "$WORK_DIR"/*.zip 2>/dev/null | head -n 1 || true)
+            if [ -z "$OUTER_ZIP" ]; then
+              echo "No settings.gradle(.kts) or .zip archive found in repository root."
+              exit 1
+            fi
+            echo "Found ZIP: $OUTER_ZIP"
+            EXTRACT_DIR="/tmp/logicont_src"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -qo "$OUTER_ZIP" -d "$EXTRACT_DIR"
+
+            # Unzip nested split ZIPs (e.g., Logicont_part1_android.zip & Logicont_part2_web.zip)
+            NESTED_ZIPS=$(find "$EXTRACT_DIR" -maxdepth 2 -name "*.zip" || true)
+            if [ -n "$NESTED_ZIPS" ]; then
+              echo "Extracting nested split ZIPs..."
+              echo "$NESTED_ZIPS" | while IFS= read -r nz; do
+                echo "  -> $nz"
+                unzip -qo "$nz" -d "$EXTRACT_DIR"
+              done
+            fi
+
+            WORK_DIR="$EXTRACT_DIR"
+            SETTINGS_PATH=$(find "$WORK_DIR" -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 || true)
+          fi
+
+          if [ -z "$SETTINGS_PATH" ]; then
+            echo "settings.gradle.kts could not be found even after unzipping."
             exit 1
           fi
+
           PROJECT_DIR=$(dirname "$SETTINGS_PATH")
           WEB_DIR="$PROJECT_DIR/web"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
@@ -39,6 +70,7 @@ jobs:
         working-directory: ${{ steps.find_roots.outputs.web_dir }}
         run: |
           npm install --legacy-peer-deps
+          npx tsc --noEmit
           npm run build
           rm -rf ../app/src/main/assets/web
           mkdir -p ../app/src/main/assets/web
@@ -59,8 +91,29 @@ jobs:
         working-directory: ${{ steps.find_roots.outputs.project_dir }}
         run: gradle assembleDebug --stacktrace
 
-      - name: Upload Debug APK
+      - name: Copy APK to release staging path
+        id: apk
+        run: |
+          APK_SRC="${{ steps.find_roots.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk"
+          APK_OUT="/tmp/Logicont-debug-build-${{ github.run_number }}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          echo "apk_path=$APK_OUT" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$(basename "$APK_OUT")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: Logicont-debug-apk
-          path: ${{ steps.find_roots.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.apk.outputs.apk_path }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          TITLE="Logicont Debug APK (#${{ github.run_number }})"
+          NOTES="Automated build from commit ${{ github.sha }}."
+          gh release create "$TAG" "${{ steps.apk.outputs.apk_path }}" \
+            --title "$TITLE" \
+            --notes "$NOTES" \
+            --latest
